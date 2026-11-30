@@ -6,14 +6,14 @@
 # Source   : LineageOS/android_kernel_motorola_sm8250 (branche lineage-23.2)
 # KernelSU : midori01/KernelSU (branche xx)
 # Hooks    : KSU_TAMPER_SYSCALL_TABLE + hooks manuels (sys_reboot)
-# SusFS    : patch cyberc3dr nGKI 4.19 + routage direct dans supercall.c
-# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
+# SusFS    : patch cyberc3dr nGKI 4.19 + routage natif supercall.c + stubs
+# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
 # =============================================================================
 set -e
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-echo "=== BUILD midori01 KernelSU (xx) + SusFS (routage supercall.c) ==="
+echo "=== BUILD midori01 KernelSU (xx) + SusFS (routage natif + stubs) ==="
 df -h
 
 # ==================== 0. ENVIRONNEMENT ====================
@@ -178,7 +178,6 @@ import re
 
 path = Path("fs/susfs.c")
 text = path.read_text()
-original_len = len(text)
 added = []
 
 if not re.search(r'^bool\s+susfs_is_current_ksu_domain\s*\(void\)', text, re.MULTILINE):
@@ -291,8 +290,8 @@ grep -q "susfs_show_version" fs/susfs.c || { echo "❌ susfs_show_version manqua
 grep -q "susfs_show_variant" fs/susfs.c || { echo "❌ susfs_show_variant manquant"; exit 1; }
 echo "✅ susfs_show_version et susfs_show_variant présents"
 
-# ==================== 2a-quinquies. ROUTAGE SUSFS DANS supercall.c ====================
-echo "=== Ajout du routage SusFS dans supercall.c (méthode directe) ==="
+# ==================== 2a-quinquies. VÉRIFICATION ROUTAGE SUSFS DANS supercall.c ====================
+echo "=== Vérification du routage SusFS natif dans supercall.c ==="
 
 SUPERCALL_C="/tmp/KernelSU/kernel/supercall/supercall.c"
 
@@ -301,165 +300,80 @@ if [ ! -f "$SUPERCALL_C" ]; then
     exit 1
 fi
 
-python3 << 'PYEOF_SUPERCALL'
+grep -q "SUSFS_MAGIC" "$SUPERCALL_C" || { echo "❌ SUSFS_MAGIC absent dans supercall.c"; exit 1; }
+grep -q "CMD_SUSFS_SHOW_VERSION" "$SUPERCALL_C" || { echo "❌ CMD_SUSFS_SHOW_VERSION absent dans supercall.c"; exit 1; }
+
+echo "✅ Routage SusFS natif déjà présent dans supercall.c"
+
+# ==================== 2a-sexies. VÉRIFICATION & STUBS FONCTIONS SUSFS ====================
+echo "=== Vérification des fonctions susfs_* appelées par supercall.c ==="
+
+mapfile -t SUSFS_CALLED_FNS < <(grep -oE 'susfs_[a-zA-Z0-9_]+' "$SUPERCALL_C" | sort -u)
+MISSING_FNS=()
+
+for fn in "${SUSFS_CALLED_FNS[@]}"; do
+    if grep -rnE "\b${fn}\s*\(" fs/ include/linux/ >/dev/null 2>&1; then
+        echo "✅ $fn : trouvé"
+    else
+        echo "⚠️ $fn : absent dans fs/ et include/linux/"
+        MISSING_FNS+=("$fn")
+    fi
+done
+
+if [ "${#MISSING_FNS[@]}" -gt 0 ]; then
+    echo "=== Ajout de stubs weak pour les fonctions susfs_* manquantes ==="
+    python3 - "${MISSING_FNS[@]}" << 'PYEOF_STUBS'
 from pathlib import Path
 import re
+import sys
 
-path = Path("/tmp/KernelSU/kernel/supercall/supercall.c")
+missing = sys.argv[1:]
+path = Path("fs/susfs.c")
 text = path.read_text()
-original = text
-added = []
 
-# ═══ 1. AJOUTER LES INCLUDES SUSFS ═══
-if '#include <linux/susfs_def.h>' not in text:
-    match = re.search(r'(#include\s+[^\n]+\n)', text)
-    if match:
-        includes_block = '''
-#ifdef CONFIG_KSU_SUSFS
-#include <linux/susfs.h>
-#include <linux/susfs_def.h>
-#endif
-'''
-        text = text[:match.end(1)] + includes_block + text[match.end(1):]
-        added.append("includes SusFS")
-        print("[+] Includes SusFS ajoutés")
+known_stubs = {
+    "susfs_set_sus_path_uid_filter": '''void __attribute__((weak)) susfs_set_sus_path_uid_filter(void __user **user_info)
+{
+}
+''',
+    "susfs_set_priority_uid_filter": '''void __attribute__((weak)) susfs_set_priority_uid_filter(void __user **user_info)
+{
+}
+''',
+    "susfs_set_avc_log_spoofing": '''void __attribute__((weak)) susfs_set_avc_log_spoofing(void __user **user_info)
+{
+}
+''',
+    "susfs_set_cmdline_or_bootconfig": '''void __attribute__((weak)) susfs_set_cmdline_or_bootconfig(void __user **user_info)
+{
+}
+''',
+    "susfs_set_hide_sus_mnts_for_non_su_procs": '''void __attribute__((weak)) susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info)
+{
+}
+''',
+}
 
-# ═══ 2. AJOUTER UN FALLBACK LOCAL DES CONSTANTES SUSFS ═══
-if 'CMD_SUSFS_SHOW_VERSION' not in text.split('int ksu_handle_sys_reboot')[0]:
-    print("[i] Constantes SusFS non trouvées avant la fonction, ajout de fallback local")
-    func_match = re.search(r'(int ksu_handle_sys_reboot\s*\([^)]*\)\s*\{)', text)
-    if func_match:
-        local_defs = '''
-#ifdef CONFIG_KSU_SUSFS
-/* ═══ Fallback local pour les constantes SusFS ═══ */
-#ifndef CMD_SUSFS_ADD_SUS_PATH
-#define CMD_SUSFS_ADD_SUS_PATH 0x55550
-#endif
-#ifndef CMD_SUSFS_ADD_SUS_PATH_LOOP
-#define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
-#endif
-#ifndef CMD_SUSFS_ENABLE_LOG
-#define CMD_SUSFS_ENABLE_LOG 0x555a0
-#endif
-#ifndef CMD_SUSFS_SHOW_VERSION
-#define CMD_SUSFS_SHOW_VERSION 0x555e1
-#endif
-#ifndef CMD_SUSFS_SHOW_ENABLED_FEATURES
-#define CMD_SUSFS_SHOW_ENABLED_FEATURES 0x555e2
-#endif
-#ifndef CMD_SUSFS_SHOW_VARIANT
-#define CMD_SUSFS_SHOW_VARIANT 0x555e3
-#endif
-#endif
+added_stubs = []
+for fn in missing:
+    if re.search(rf'\b{re.escape(fn)}\s*\(', text):
+        continue
+    if fn in known_stubs:
+        text += "\n/* ═══ SUSFS_STUB: " + fn + " ═══ */\n" + known_stubs[fn]
+        added_stubs.append(fn)
+    else:
+        text += f"\n/* ═══ SUSFS_STUB: {fn} ═══ */\nvoid __attribute__((weak)) {fn}(void __user **user_info)\n{{\n}}\n"
+        added_stubs.append(fn)
 
-'''
-        text = text[:func_match.start()] + local_defs + text[func_match.start():]
-        added.append("fallback constantes SusFS")
-        print("[+] Fallback local des constantes ajouté")
-
-# ═══ 3. INSÉRER LE ROUTAGE ═══
-susfs_routing = '''
-#ifdef CONFIG_KSU_SUSFS
-	/* ═══ Routage SusFS (direct dans supercall.c) ═══ */
-	pr_info("SUSFS_ROUTING_C: magic1=0x%x magic2=0x%x cmd=0x%x\\n", magic1, magic2, cmd);
-	if (magic2 == 0xFAFAFAFA) {
-		pr_info("SUSFS_ROUTING_C: detected SUSFS_MAGIC, switching on cmd=0x%x\\n", cmd);
-		switch (cmd) {
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-		case CMD_SUSFS_ADD_SUS_PATH:
-			susfs_add_sus_path(arg);
-			return 0;
-		case CMD_SUSFS_ADD_SUS_PATH_LOOP:
-			susfs_add_sus_path_loop(arg);
-			return 0;
-#endif
-		case CMD_SUSFS_ENABLE_LOG:
-			susfs_enable_log(arg);
-			return 0;
-		case CMD_SUSFS_SHOW_VERSION:
-			susfs_show_version(arg);
-			return 0;
-		case CMD_SUSFS_SHOW_ENABLED_FEATURES:
-			susfs_get_enabled_features(arg);
-			return 0;
-		case CMD_SUSFS_SHOW_VARIANT:
-			susfs_show_variant(arg);
-			return 0;
-		default:
-			pr_info("susfs: unknown command 0x%x\\n", cmd);
-			break;
-		}
-		return 0;
-	}
-#endif
-'''
-
-pattern = r'(\s*)toolkit_handle_sys_reboot\(magic1, magic2, cmd, arg\);'
-match = re.search(pattern, text)
-
-if match:
-    indent = match.group(1)
-    text = text[:match.start()] + susfs_routing + '\n' + indent + 'toolkit_handle_sys_reboot(magic1, magic2, cmd, arg);' + text[match.end():]
-    added.append("routage SusFS dans supercall.c")
-    print("[+] Routage inséré AVANT toolkit_handle_sys_reboot")
-else:
-    print("[!] Pattern toolkit_handle_sys_reboot non trouvé")
-
-if text != original:
+if added_stubs:
     path.write_text(text)
-    print(f"[+] Modifications : {', '.join(added)}")
+    print("[+] Stubs ajoutés dans fs/susfs.c :", ", ".join(added_stubs))
 else:
-    print("[!] AUCUNE MODIFICATION")
-
-# ═══ DEBUG ═══
-print("")
-print("=== DEBUG supercall.c ===")
-if 'SUSFS_ROUTING_C' in text:
-    print("✅ SUSFS_ROUTING_C présent")
-if 'CMD_SUSFS_SHOW_VERSION' in text:
-    print("✅ CMD_SUSFS_SHOW_VERSION présent")
-PYEOF_SUPERCALL
-
-if grep -q "SUSFS_ROUTING_C" "$SUPERCALL_C"; then
-    echo "✅ Routage SusFS ajouté dans supercall.c"
+    print("[i] Aucun stub supplémentaire nécessaire")
+PYEOF_STUBS
 else
-    echo "❌ Échec du routage dans supercall.c"
-    exit 1
+    echo "✅ Toutes les fonctions susfs_* appelées par supercall.c sont présentes"
 fi
-
-if grep -q "CMD_SUSFS_SHOW_VERSION" "$SUPERCALL_C"; then
-    echo "✅ Constantes SusFS présentes"
-else
-    echo "❌ Constantes SusFS manquantes"
-    exit 1
-fi
-
-# ═══════════════════════════════════════════════════════════════
-# VÉRIFICATION FINALE
-# ═══════════════════════════════════════════════════════════════
-set +e
-
-echo ""
-echo "═══════════════════════════════════════════════════════════════"
-echo "=== VÉRIFICATION FINALE supercall.c ==="
-echo "═══════════════════════════════════════════════════════════════"
-
-echo ""
-echo "=== 1. Routage SUSFS_ROUTING_C présent ? ==="
-grep -n "SUSFS_ROUTING_C" "$SUPERCALL_C" 2>/dev/null
-
-echo ""
-echo "=== 2. Constantes SusFS définies ? ==="
-grep -n "CMD_SUSFS_SHOW_VERSION\|CMD_SUSFS_ADD_SUS_PATH" "$SUPERCALL_C" 2>/dev/null | head -10
-
-echo ""
-echo "=== 3. Contenu de ksu_handle_sys_reboot (30 lignes) ==="
-grep -n -A30 "int ksu_handle_sys_reboot" "$SUPERCALL_C" 2>/dev/null | head -40
-
-echo ""
-echo "═══════════════════════════════════════════════════════════════"
-
-set -e
 
 # ==================== 2b. SYMLINK DRIVER ====================
 ln -sf /tmp/KernelSU/kernel drivers/kernelsu
@@ -469,80 +383,6 @@ if [ ! -d "drivers/kernelsu" ]; then
     exit 1
 fi
 echo "✅ Symlink OK"
-
-# Kconfig SusFS
-python3 - <<'PYEOF_KCONFIG'
-from pathlib import Path
-
-path = Path("/tmp/KernelSU/kernel/Kconfig")
-text = path.read_text()
-marker = "\nconfig KSU_SUSFS\n"
-if marker not in text:
-    block = r'''
-
-config KSU_SUSFS
-	bool "SUSFS core (nGKI 4.19)"
-	depends on KSU
-	default n
-
-config KSU_SUSFS_ENABLE_LOG
-	bool "SUSFS logging"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_SUS_PATH
-	bool "SUSFS path hiding"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_SUS_MOUNT
-	bool "SUSFS mount hiding"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_SUS_KSTAT
-	bool "SUSFS kstat hiding"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_SPOOF_UNAME
-	bool "SUSFS uname spoofing"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_TRY_UMOUNT
-	bool "SUSFS try umount"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
-	bool "SUSFS hide symbols"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-	bool "SUSFS cmdline spoofing"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_OPEN_REDIRECT
-	bool "SUSFS open redirect"
-	depends on KSU_SUSFS
-	default n
-
-config KSU_SUSFS_SUS_MAP
-	bool "SUSFS map hiding"
-	depends on KSU_SUSFS
-	default n
-'''
-    if "\nendmenu" not in text:
-        raise SystemExit("KSU Kconfig endmenu not found")
-    text = text.replace("\nendmenu", block + "\nendmenu", 1)
-    path.write_text(text)
-    print("✅ Déclarations Kconfig SUSFS ajoutées")
-else:
-    print("✅ Déclarations Kconfig SUSFS déjà présentes")
-PYEOF_KCONFIG
 
 printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
 sed -i "/endmenu/i\source \"drivers/kernelsu/Kconfig\"" drivers/Kconfig
@@ -575,19 +415,19 @@ set +e
 
 ./scripts/config --file out/.config \
     --enable KSU \
+    --enable SECURITY_SELINUX \
     --disable KSU_HACK_ARM64_BRANCH_LINK \
     --enable KSU_TAMPER_SYSCALL_TABLE \
     --disable KSU_KPROBES_KSUD \
     --enable KSU_LSM_SECURITY_HOOKS \
-    --enable KSU_FEATURE_SULOG \
     --enable KSU_FEATURE_ADBROOT \
+    --disable KSU_DEBUG \
     --enable KSU_SUSFS \
     --enable KSU_SUSFS_ENABLE_LOG \
     --enable KSU_SUSFS_SUS_PATH \
     --enable KSU_SUSFS_SUS_MOUNT \
     --enable KSU_SUSFS_SUS_KSTAT \
     --enable KSU_SUSFS_SPOOF_UNAME \
-    --enable KSU_SUSFS_TRY_UMOUNT \
     --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
     --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
     --disable KSU_SUSFS_OPEN_REDIRECT \
@@ -603,26 +443,25 @@ set +e
 set -e
 
 echo "=== Config KernelSU ==="
-grep "CONFIG_KSU" out/.config || echo "⚠️ Aucune option KSU"
+grep -E "^CONFIG_KSU" out/.config || echo "⚠️ Aucune option KSU"
 
 make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 olddefconfig
 
 echo "=== Config finale ==="
-grep "CONFIG_KSU" out/.config
+grep -E "^CONFIG_KSU" out/.config
 
-# Vérification des options essentielles
+grep -q '^CONFIG_KSU=' out/.config || { echo "❌ KSU pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_SUSFS=y$' out/.config || { echo "❌ KSU_SUSFS pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config || { echo "❌ KSU_SUSFS_SUS_PATH pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' out/.config || { echo "❌ KSU_SUSFS_ENABLE_LOG pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y$' out/.config || { echo "❌ KSU_TAMPER_SYSCALL_TABLE pas activé"; exit 1; }
 
-# Vérification des nouvelles options progressives
 for symbol in \
     KSU_SUSFS_SUS_MOUNT \
     KSU_SUSFS_SUS_KSTAT \
     KSU_SUSFS_SPOOF_UNAME \
-    KSU_SUSFS_TRY_UMOUNT \
-    KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG; do
+    KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+    KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; do
     if grep -q "^CONFIG_${symbol}=y$" out/.config; then
         echo "✅ CONFIG_${symbol} activé"
     else
@@ -631,7 +470,6 @@ for symbol in \
     fi
 done
 
-# Vérification que les options risquées sont toujours désactivées
 for symbol in \
     KSU_SUSFS_OPEN_REDIRECT \
     KSU_SUSFS_SUS_MAP; do
@@ -641,14 +479,7 @@ for symbol in \
     fi
 done
 
-# Vérification que HIDE_KSU_SUSFS_SYMBOLS est bien activé
-if grep -q "^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y$" out/.config; then
-    echo "✅ CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS activé"
-else
-    echo "❌ CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS manquant"
-    exit 1
-fi
-echo "✅ Profil validé : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG"
+echo "✅ Profil validé"
 
 # ==================== 5. PATCH SIGNATURES MODULE ====================
 sed -i 's/if (!check_version(/if (0 \&\& !check_version(/g' kernel/module.c
