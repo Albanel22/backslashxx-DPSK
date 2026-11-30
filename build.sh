@@ -1,10 +1,10 @@
 #!/bin/bash
 # =============================================================================
-# BUILD : LineageOS 23.2 (Android 16 QPR2) + backslashxx KernelSU + SusFS
+# BUILD : LineageOS 23.2 (Android 16 QPR2) + midori01 KernelSU (xx) + SusFS
 # Appareil : Motorola One 5G Ace (kiev / lito)
 # Kernel   : 4.19.325
 # Source   : LineageOS/android_kernel_motorola_sm8250 (branche lineage-23.2)
-# KernelSU : backslashxx/KernelSU v3.3.0-52
+# KernelSU : midori01/KernelSU (branche xx)
 # Hooks    : KSU_TAMPER_SYSCALL_TABLE + hooks manuels (sys_reboot)
 # SusFS    : patch cyberc3dr nGKI 4.19 + routage direct dans supercall.c
 # Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
@@ -13,7 +13,7 @@ set -e
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-echo "=== BUILD backslashxx KernelSU v3.3.0-52 + SusFS (routage supercall.c) ==="
+echo "=== BUILD midori01 KernelSU (xx) + SusFS (routage supercall.c) ==="
 df -h
 
 # ==================== 0. ENVIRONNEMENT ====================
@@ -87,19 +87,14 @@ if 'get_cred_rcu(cred)' not in content:
 PYEOF
 fi
 
-# ==================== 2. CLONE KERNELSU v3.3.0-52 (backslashxx) ====================
-echo "=== Clone KernelSU v3.3.0-52 (backslashxx) ==="
+# ==================== 2. CLONE KERNELSU (midori01 / branche xx) ====================
+echo "=== Clone KernelSU (midori01 / branche xx) ==="
 rm -rf drivers/kernelsu /tmp/KernelSU || true
 
-git clone --depth=1 https://github.com/midori01/KernelSU/tree/xx.git /tmp/KernelSU
+git clone --depth=1 --branch xx https://github.com/midori01/KernelSU.git /tmp/KernelSU
 cd /tmp/KernelSU
-if git fetch --depth=1 origin tag v3.3.0-52 2>/dev/null; then
-    git checkout v3.3.0-52
-    echo "✅ Tag v3.3.0-52 checkout"
-else
-    echo "⚠️ Tag v3.3.0-52 introuvable, utilisation de la branche par défaut"
-fi
 git log --oneline -1
+echo "✅ Branche xx checkout"
 cd "$GITHUB_WORKSPACE/kernel_sources"
 
 # ==================== 2a. SUSFS nGKI ====================
@@ -735,12 +730,8 @@ export AR_PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot -I$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android"
 
 rm -rf "$GITHUB_WORKSPACE/ksud-src"
-git clone --depth=1 https://github.com/backslashxx/KernelSU.git "$GITHUB_WORKSPACE/ksud-src"
+git clone --depth=1 --branch xx https://github.com/midori01/KernelSU.git "$GITHUB_WORKSPACE/ksud-src"
 cd "$GITHUB_WORKSPACE/ksud-src"
-
-if git fetch --depth=1 origin tag v3.3.0-52 2>/dev/null; then
-    git checkout v3.3.0-52
-fi
 
 if [ "$NEED_BUILD_RS_PATCH" = "1" ]; then
     find "$GITHUB_WORKSPACE/ksud-src" -name "build.rs" -exec sed -i 's/std=gnu23/std=gnu17/g' {} \;
