@@ -91,7 +91,7 @@ fi
 echo "=== Clone KernelSU v3.3.0-52 (backslashxx) ==="
 rm -rf drivers/kernelsu /tmp/KernelSU || true
 
-git clone --depth=1 https://github.com/backslashxx/KernelSU.git /tmp/KernelSU
+git clone --depth=1 https://github.com/midori01/KernelSU/tree/xx.git /tmp/KernelSU
 cd /tmp/KernelSU
 if git fetch --depth=1 origin tag v3.3.0-52 2>/dev/null; then
     git checkout v3.3.0-52
