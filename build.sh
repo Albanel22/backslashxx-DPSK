@@ -223,6 +223,50 @@ for sym in susfs_is_current_ksu_domain susfs_ksu_sid susfs_priv_app_sid; do
 done
 echo "✅ Toutes les définitions présentes"
 
+# ==================== 2a-septies. SUPPRESSION DES DOUBLONS SUSFS ====================
+echo "=== Suppression des définitions SUSFS en double dans fs/susfs.c ==="
+
+python3 << 'PYEOF_DEDUP'
+from pathlib import Path
+import re
+
+path = Path("fs/susfs.c")
+text = path.read_text()
+removed = []
+
+# Supprime susfs_is_current_ksu_domain (déjà dans ksu.o)
+pattern1 = r'\n*/\* ═══ SUSFS_FIX: susfs_is_current_ksu_domain ═══ \*/\nbool susfs_is_current_ksu_domain\(void\)\n\{[^}]*\}\nEXPORT_SYMBOL\(susfs_is_current_ksu_domain\);\n?'
+if re.search(pattern1, text):
+    text = re.sub(pattern1, '\n', text)
+    removed.append("susfs_is_current_ksu_domain")
+
+# Supprime susfs_ksu_sid (déjà dans ksu.o)
+pattern2 = r'\n*/\* ═══ SUSFS_FIX: susfs_ksu_sid ═══ \*/\nu32 susfs_ksu_sid = 0;\nEXPORT_SYMBOL\(susfs_ksu_sid\);\n?'
+if re.search(pattern2, text):
+    text = re.sub(pattern2, '\n', text)
+    removed.append("susfs_ksu_sid")
+
+# Supprime susfs_priv_app_sid (déjà dans ksu.o)
+pattern3 = r'\n*/\* ═══ SUSFS_FIX: susfs_priv_app_sid ═══ \*/\nu32 susfs_priv_app_sid = 0;\nEXPORT_SYMBOL\(susfs_priv_app_sid\);\n?'
+if re.search(pattern3, text):
+    text = re.sub(pattern3, '\n', text)
+    removed.append("susfs_priv_app_sid")
+
+if removed:
+    path.write_text(text)
+    print(f"[+] Doublons supprimés de fs/susfs.c : {', '.join(removed)}")
+else:
+    print("[i] Aucun doublon trouvé (peut-être déjà supprimés)")
+PYEOF_DEDUP
+
+# Vérification : ces symboles ne doivent plus être définis dans fs/susfs.c
+for sym in susfs_is_current_ksu_domain susfs_ksu_sid susfs_priv_app_sid; do
+    if grep -qE "^(bool|u32)\s+${sym}" fs/susfs.c; then
+        echo "⚠️ Attention : ${sym} est encore défini dans fs/susfs.c"
+    fi
+done
+echo "✅ Vérification des doublons terminée"
+
 # ==================== 2a-quater. AJOUT SHOW_VERSION + SHOW_VARIANT ====================
 echo "=== Ajout de susfs_show_version et susfs_show_variant ==="
 
