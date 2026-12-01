@@ -668,9 +668,30 @@ echo "✅ ksud compilé"
 # ==================== 9. REPACK ====================
 cd "$GITHUB_WORKSPACE"
 
-curl -fLo boot-stock.img "https://mirrorbits.lineageos.org/full/kiev/20260920/boot.img"
-curl -fLo dtbo-stock.img "https://mirrorbits.lineageos.org/full/kiev/20260920/dtbo.img" 2>/dev/null || true
+echo "=== Téléchargement des images depuis Google Drive ==="
+pip install --quiet gdown
 
+# --- boot.img ---
+BOOT_FILE_ID="1AhWuM99TFBEBLHHPzJSjbSh3rKx7UGis"
+gdown "https://drive.google.com/uc?id=${BOOT_FILE_ID}" -O boot-stock.img
+if [ ! -s boot-stock.img ]; then
+    echo "❌ boot-stock.img vide ou absent"
+    ls -lh boot-stock.img 2>/dev/null || true
+    exit 1
+fi
+echo "✅ boot-stock.img téléchargé : $(du -h boot-stock.img | cut -f1)"
+
+# --- dtbo.img ---
+DTBO_FILE_ID="11451aa0CCzyVtNTYOK2n6oH6E0PT-2NX"
+gdown "https://drive.google.com/uc?id=${DTBO_FILE_ID}" -O dtbo-stock.img
+if [ ! -s dtbo-stock.img ]; then
+    echo "❌ dtbo-stock.img vide ou absent"
+    ls -lh dtbo-stock.img 2>/dev/null || true
+    exit 1
+fi
+echo "✅ dtbo-stock.img téléchargé : $(du -h dtbo-stock.img | cut -f1)"
+
+# --- Préparation magiskboot ---
 mkdir -p repack
 cp boot-stock.img repack/boot.img
 wget -q https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk -O Magisk-v27.0.apk
@@ -682,16 +703,24 @@ rm -rf Magisk-v27.0.apk lib/
 cd repack
 set +e
 ./magiskboot unpack boot.img
+UNPACK_RC=$?
 set -e
+if [ "$UNPACK_RC" -ne 0 ]; then
+    echo "❌ magiskboot unpack a échoué (rc=$UNPACK_RC)"
+    exit 1
+fi
 
+# Remplace le kernel par celui compilé
 cp "$GITHUB_WORKSPACE/kernel_sources/out/arch/arm64/boot/Image" kernel
 
+# Ajoute ksud dans le ramdisk
 ./magiskboot cpio ramdisk.cpio \
     "mkdir 0755 data" \
     "mkdir 0755 data/adb" \
     "mkdir 0755 data/adb/ksud" \
     "add 0755 data/adb/ksud/ksud $GITHUB_WORKSPACE/ksud"
 
+# Ajoute un binaire su minimal dans /system/bin
 cp "$GITHUB_WORKSPACE/ksud" local_su_binary
 chmod 755 local_su_binary
 ./magiskboot cpio ramdisk.cpio \
@@ -700,9 +729,20 @@ chmod 755 local_su_binary
     "add 06755 system/bin/su ./local_su_binary"
 rm -f local_su_binary
 
+# Repack
+set +e
 ./magiskboot repack boot.img new-boot.img
+REPACK_RC=$?
+set -e
+if [ "$REPACK_RC" -ne 0 ] || [ ! -s new-boot.img ]; then
+    echo "❌ magiskboot repack a échoué (rc=$REPACK_RC)"
+    exit 1
+fi
+
 mv new-boot.img ../final_boot.img
 cd ..
+
+echo "✅ Repack terminé : $(du -h final_boot.img | cut -f1)"
 
 # ==================== 10. SORTIE ====================
 mkdir -p output
