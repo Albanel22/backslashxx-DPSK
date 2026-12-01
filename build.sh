@@ -402,18 +402,23 @@ export CROSS_COMPILE=aarch64-linux-gnu-
 export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
 
 mkdir -p out
-CONFIG=$(find arch/arm64/configs/vendor/ -name "*lito*" -o -name "*kiev*" 2>/dev/null | head -1)
-if [ -z "$CONFIG" ]; then
-    CONFIG=$(find arch/arm64/configs/ -name "*lito*" -o -name "*kiev*" | head -1)
-fi
-CONFIG_NAME=${CONFIG#arch/arm64/configs/}
-echo "Config utilisée: $CONFIG_NAME"
 
-# --- 4.1 : génère la config de base ---
-make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 $CONFIG_NAME
+# --- 4.0 : defconfig principal + fragment overlay ---
+CONFIG_NAME="vendor/lito-perf_defconfig"
+OVERLAY_CONFIG="vendor/ext_config/debug-lito-kiev.config"
+
+echo "Config de base   : $CONFIG_NAME"
+echo "Fragment overlay : $OVERLAY_CONFIG"
+
+# --- 4.1 : génère la config de base + overlay en une passe ---
+make O=out LLVM=1 \
+    CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
+    $CONFIG_NAME $OVERLAY_CONFIG
 
 # --- 4.2 : résous d'abord les dépendances de la config de base ---
-make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 olddefconfig
+make O=out LLVM=1 \
+    CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
+    olddefconfig
 
 # --- 4.3 : vérifie que les dépendances de KSU sont présentes ---
 echo "=== Vérification des dépendances de KSU ==="
@@ -425,7 +430,6 @@ for dep in SECURITY SECURITY_SELINUX SECCOMP; do
         ./scripts/config --file out/.config --enable "$dep"
     fi
 done
-# CPU_BIG_ENDIAN doit rester désactivé
 ./scripts/config --file out/.config --disable CPU_BIG_ENDIAN
 
 # --- 4.4 : applique les options KernelSU/SUSFS APRÈS olddefconfig ---
@@ -457,8 +461,10 @@ done
     --enable THREAD_INFO_IN_TASK \
     --disable CC_WERROR
 
-# --- 4.5 : re-résous les dépendances (les options forcées restent) ---
-make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 olddefconfig
+# --- 4.5 : re-résous les dépendances ---
+make O=out LLVM=1 \
+    CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
+    olddefconfig
 
 # --- 4.6 : DEBUG + vérification finale ---
 echo "=== DEBUG: lignes KSU après olddefconfig ==="
