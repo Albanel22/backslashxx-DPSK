@@ -395,7 +395,7 @@ if [ -d "/tmp/KernelSU/kernel/hook" ]; then
     ls /tmp/KernelSU/kernel/hook/
 fi
 
-# ==================== 4. CONFIGURATION ====================
+# ==================== 4. CONFIGURATION (CORRIGÉE) ====================
 export ARCH=arm64
 export SUBARCH=arm64
 export CROSS_COMPILE=aarch64-linux-gnu-
@@ -409,13 +409,30 @@ fi
 CONFIG_NAME=${CONFIG#arch/arm64/configs/}
 echo "Config utilisée: $CONFIG_NAME"
 
+# --- 4.1 : génère la config de base ---
 make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 $CONFIG_NAME
 
-set +e
+# --- 4.2 : résous d'abord les dépendances de la config de base ---
+make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 olddefconfig
 
+# --- 4.3 : vérifie que les dépendances de KSU sont présentes ---
+echo "=== Vérification des dépendances de KSU ==="
+for dep in SECURITY SECURITY_SELINUX SECCOMP; do
+    if grep -q "^CONFIG_${dep}=y$" out/.config; then
+        echo "✅ CONFIG_${dep}=y"
+    else
+        echo "⚠️ CONFIG_${dep} absent, activation forcée"
+        ./scripts/config --file out/.config --enable "$dep"
+    fi
+done
+# CPU_BIG_ENDIAN doit rester désactivé
+./scripts/config --file out/.config --disable CPU_BIG_ENDIAN
+
+# --- 4.4 : applique les options KernelSU/SUSFS APRÈS olddefconfig ---
 ./scripts/config --file out/.config \
     --enable KSU \
     --enable SECURITY_SELINUX \
+    --enable SECCOMP \
     --disable KSU_HACK_ARM64_BRANCH_LINK \
     --enable KSU_TAMPER_SYSCALL_TABLE \
     --disable KSU_KPROBES_KSUD \
@@ -440,12 +457,16 @@ set +e
     --enable THREAD_INFO_IN_TASK \
     --disable CC_WERROR
 
-set -e
-
-echo "=== Config KernelSU ==="
-grep -E "^CONFIG_KSU" out/.config || echo "⚠️ Aucune option KSU"
-
+# --- 4.5 : re-résous les dépendances (les options forcées restent) ---
 make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 olddefconfig
+
+# --- 4.6 : DEBUG + vérification finale ---
+echo "=== DEBUG: lignes KSU après olddefconfig ==="
+grep -i ksu out/.config | head -40
+echo "=== DEBUG: lignes SECURITY/SELINUX/SECCOMP ==="
+grep -E "^CONFIG_(SECURITY|SECURITY_SELINUX|SECCOMP)=" out/.config || true
+echo "=== DEBUG: lignes KPROBES ==="
+grep -i kprobe out/.config | head -10 || true
 
 echo "=== Config finale ==="
 grep -E "^CONFIG_KSU" out/.config
