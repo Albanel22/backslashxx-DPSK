@@ -452,74 +452,45 @@ if '#include <linux/susfs_def.h>' not in text:
         added.append("includes SusFS")
         print("[+] Includes SusFS ajoutés")
 
-# ═══ 2. FALLBACK LOCAL DES CONSTANTES SUSFS ═══
-if 'CMD_SUSFS_SHOW_VERSION' not in text.split('int ksu_handle_sys_reboot')[0]:
-    print("[i] Constantes SusFS non trouvées avant la fonction, ajout de fallback local")
-    func_match = re.search(r'(int ksu_handle_sys_reboot\s*\([^)]*\)\s*\{)', text)
-    if func_match:
-        local_defs = '''
-#ifdef CONFIG_KSU_SUSFS
-/* ═══ Fallback local pour les constantes SusFS ═══ */
-#ifndef CMD_SUSFS_ADD_SUS_PATH
-#define CMD_SUSFS_ADD_SUS_PATH 0x55550
-#endif
-#ifndef CMD_SUSFS_ADD_SUS_PATH_LOOP
-#define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
-#endif
-#ifndef CMD_SUSFS_ENABLE_LOG
-#define CMD_SUSFS_ENABLE_LOG 0x555a0
-#endif
-#ifndef CMD_SUSFS_SHOW_VERSION
-#define CMD_SUSFS_SHOW_VERSION 0x555e1
-#endif
-#ifndef CMD_SUSFS_SHOW_ENABLED_FEATURES
-#define CMD_SUSFS_SHOW_ENABLED_FEATURES 0x555e2
-#endif
-#ifndef CMD_SUSFS_SHOW_VARIANT
-#define CMD_SUSFS_SHOW_VARIANT 0x555e3
-#endif
-#endif
-'''
-        text = text[:func_match.start()] + local_defs + text[func_match.start():]
-        added.append("fallback constantes SusFS")
-        print("[+] Fallback local des constantes ajouté")
 
-# ═══ 3. INSÉRER LE ROUTAGE ═══
-susfs_routing = r'''
-#ifdef CONFIG_KSU_SUSFS
-	/* ═══ Routage SusFS (direct dans supercall.c) ═══ */
-	pr_info("SUSFS_ROUTING_C: magic1=0x%x magic2=0x%x cmd=0x%x\n", magic1, magic2, cmd);
-	if (magic2 == 0xFAFAFAFA) {
-		pr_info("SUSFS_ROUTING_C: detected SUSFS_MAGIC, switching on cmd=0x%x\n", cmd);
-		switch (cmd) {
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-		case CMD_SUSFS_ADD_SUS_PATH:
-			susfs_add_sus_path(arg);
-			return 0;
-		case CMD_SUSFS_ADD_SUS_PATH_LOOP:
-			susfs_add_sus_path_loop(arg);
-			return 0;
-#endif
-		case CMD_SUSFS_ENABLE_LOG:
-			susfs_enable_log(arg);
-			return 0;
-		case CMD_SUSFS_SHOW_VERSION:
-			susfs_show_version(arg);
-			return 0;
-		case CMD_SUSFS_SHOW_ENABLED_FEATURES:
-			susfs_get_enabled_features(arg);
-			return 0;
-		case CMD_SUSFS_SHOW_VARIANT:
-			susfs_show_variant(arg);
-			return 0;
-		default:
-			pr_info("susfs: unknown command 0x%x\n", cmd);
-			break;
-		}
-		return 0;
-	}
-#endif
-'''
+# ═══ 3. GÉNÉRER LE ROUTAGE COMPLET DEPUIS LES HEADERS ═══
+hdr = Path("include/linux/susfs.h").read_text()
+dfd = Path("include/linux/susfs_def.h").read_text()
+funcs = set(re.findall(r'\b(susfs_[a-z0-9_]+)\s*\(', hdr))
+cmds = re.findall(r'^[ \t]*#define[ \t]+(CMD_SUSFS_[A-Z0-9_]+)[ \t]', dfd, re.M)
+if not cmds:   # au cas où ce soit un enum
+    cmds = list(dict.fromkeys(re.findall(r'\b(CMD_SUSFS_[A-Z0-9_]+)\b\s*[=,]', dfd)))
+exc = {'SHOW_ENABLED_FEATURES': 'susfs_get_enabled_features',
+       'ADD_SUS_KSTAT_STATICALLY': 'susfs_add_sus_kstat'}
+cases, skipped = [], []
+for c in cmds:
+    suf = c[len('CMD_SUSFS_'):]
+    cands = [exc[suf]] if suf in exc else [
+        'susfs_' + suf.lower(), 'susfs_set_' + suf.lower(),
+        'susfs_get_' + suf.lower(), 'susfs_add_' + suf.lower()]
+    fn = next((f for f in cands if f in funcs), None)
+    if fn:
+        cases.append(f"\t\tcase {c}:\n\t\t\t{fn}(arg);\n\t\t\treturn 0;")
+    else:
+        skipped.append(c)
+print(f"[i] {len(cases)} commandes routees / {len(cmds)} definies")
+print(f"[i] sans fonction trouvee : {skipped}")
+if len(cases) < 10:
+    raise SystemExit("❌ routage incomplet : headers inattendus, ne pas continuer")
+
+susfs_routing = (
+ "\n#ifdef CONFIG_KSU_SUSFS\n"
+ "\t/* SUSFS_ROUTING_C — routage genere depuis susfs.h / susfs_def.h */\n"
+ "\tif (magic2 == 0xFAFAFAFA) {\n"
+ "\t\tswitch (cmd) {\n"
+ + "\n".join(cases) + "\n"
+ "\t\tdefault:\n"
+ "\t\t\tpr_info(\"susfs: commande NON routee 0x%x\\n\", cmd);\n"
+ "\t\t\tbreak;\n"
+ "\t\t}\n"
+ "\t\treturn 0;\n"
+ "\t}\n#endif\n"
+)
 
 pattern = r'(\s*)toolkit_handle_sys_reboot\(magic1, magic2, cmd, arg\);'
 match = re.search(pattern, text)
@@ -1014,6 +985,10 @@ rm -f local_su_binary
 ./magiskboot repack boot.img new-boot.img
 mv new-boot.img ../final_boot.img
 cd ..
+
+cp out/System.map "$GITHUB_WORKSPACE/output/System.map" 2>/dev/null || true
+cp out/.config "$GITHUB_WORKSPACE/output/dotconfig" 2>/dev/null || true
+grep -cE '^[ \t]*#define[ \t]+CMD_SUSFS_' include/linux/susfs_def.h > "$GITHUB_WORKSPACE/output/nb-cmd-susfs.txt" 2>/dev/null || true
 
 # ==================== 10. SORTIE ====================
 mkdir -p output
