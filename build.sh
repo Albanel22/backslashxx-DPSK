@@ -24,6 +24,124 @@
 # =============================================================================
 set -eo pipefail   # CORRECTION C1
 
+# ==================== RAPPORT AUTOMATIQUE — une seule insertion ====================
+rapport() {
+  local rc=$?
+  set +e +o pipefail
+  local K="$GITHUB_WORKSPACE/kernel_sources"
+  local O="$GITHUB_WORKSPACE/output"
+  local R="$O/RAPPORT.txt"
+  local D="$K/drivers/kernelsu"; [ -d "$D" ] || D="$K/KernelSU-Next/kernel"
+  local SM; SM=$(ls "$O"/System.map-* 2>/dev/null | head -1)
+  local IMG; IMG=$(ls "$O"/Image-* 2>/dev/null | head -1)
+  local BOOT; BOOT=$(ls "$O"/*boot.img 2>/dev/null | head -1)
+  local BL="$K/build.log"
+
+  {
+  echo "################ RAPPORT UNIQUE — ${VER:-?} ################"
+  echo "exit_code=$rc  date=$(date -u +%FT%TZ)"
+
+  echo ""; echo "== 1. DRIVER =="
+  if [ -d "$K/KernelSU-Next/.git" ]; then
+    echo "commit   : $(git -C "$K/KernelSU-Next" rev-parse HEAD 2>/dev/null)"
+    echo "describe : $(git -C "$K/KernelSU-Next" describe --tags --always 2>/dev/null)"
+    echo "branche  : $(git -C "$K/KernelSU-Next" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+  fi
+  echo "UAPI     : $(sed -nE 's/.*KERNEL_SU_UAPI_VERSION[^0-9]*([0-9]+).*/\1/p' "$K/KernelSU-Next/uapi/supercall.h" 2>/dev/null | head -1)"
+  grep -E "^-- KernelSU-Next (version|tag|Manager|Hook mode)" "$BL" 2>/dev/null | head -8
+
+  echo ""; echo "== 2. SUSFS =="
+  grep -m1 '^#define SUSFS_VERSION' "$K/include/linux/susfs.h" 2>/dev/null || echo "header absent"
+  grep -E "^-- SUSFS_VERSION" "$BL" 2>/dev/null
+  [ -f "$K/fs/susfs.c" ] && echo "fs/susfs.c : $(wc -l < "$K/fs/susfs.c") lignes"
+
+  echo ""; echo "== 3. PATCH : rejets / fuzz / offsets =="
+  echo "rejects restants : $(find "$O/rejects" -name '*.rej' 2>/dev/null | wc -l)"
+  echo "rejects initiaux : $(find "$O/rejects-initiaux" -name '*.rej' 2>/dev/null | wc -l)"
+  grep -nE "FAILED|fuzz|offset" "$O/susfs-apply.log" 2>/dev/null | head -20 || echo "  aucun"
+
+  echo ""; echo "== 4. HOOKS MANUELS (insertion réelle dans la source) =="
+  for f in fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c; do
+    printf '  %-20s ksu_handle_ x%s\n' "$f" "$(grep -c 'ksu_handle_' "$K/$f" 2>/dev/null)"
+  done
+  grep -E "No hooks were defined|Hook mode" "$BL" 2>/dev/null | head -3
+
+  echo ""; echo "== 5. CONFIG EFFECTIVE =="
+  grep -E "^CONFIG_KSU|^# CONFIG_KSU" "$K/out/.config" 2>/dev/null || echo "  .config absent"
+
+  echo ""; echo "== 6. SYMBOLES (System.map) =="
+  if [ -n "$SM" ]; then
+    echo "  susfs_=$(grep -c ' susfs_' "$SM")  ksu_=$(grep -c ' ksu_' "$SM")  susfs_glue=$(grep -c 'susfs_glue' "$SM")"
+    for s in susfs_init susfs_add_sus_path susfs_add_sus_kstat susfs_set_uname susfs_add_sus_map \
+             susfs_add_open_redirect susfs_set_avc_log_spoofing susfs_show_version \
+             ksu_handle_sys_reboot ksu_handle_execveat ksu_handle_faccessat ksu_handle_stat \
+             ksu_handle_sys_read ksu_vfs_read_hook path_umount; do
+      printf '  %-34s %s\n' "$s" "$(grep -c " $s\$" "$SM")"
+    done
+  else echo "  System.map absent (build non terminé)"; fi
+
+  echo ""; echo "== 7. SELINUX_HIDE : compilé ou orphelin ? =="
+  if [ -d "$D" ]; then
+    grep -c 'feature/selinux_hide.o' "$D/Kbuild" 2>/dev/null | sed 's/^/  dans Kbuild objs : /'
+    [ -f "$D/feature/selinux_hide.c" ] && echo "  .c présent : $(wc -l < "$D/feature/selinux_hide.c") lignes" || echo "  .c ABSENT"
+    grep -rl 'include.*selinux_hide\.c' "$D/" 2>/dev/null | head -3
+  fi
+  [ -n "$SM" ] && { grep -E ' (ksu_selinux_hide_init|ksu_selinux_hide_handle_post_fs_data)$' "$SM" || echo "  🚨 ABSENT du binaire → Duck Detector non corrigé"; }
+
+  echo ""; echo "== 8. DISPATCH : commandes du module vs noyau =="
+  echo "  (O=oui N=non ; def=N → version mismatch ; def=O use=N → IGNORE en silence)"
+  printf '  %-38s %-5s %-5s %s\n' COMMANDE def use VERDICT
+  for c in SHOW_VERSION SHOW_VARIANT SHOW_ENABLED_FEATURES ENABLE_LOG ENABLE_AVC_LOG_SPOOFING \
+           SET_UNAME SET_CMDLINE_OR_BOOTCONFIG ADD_SUS_PATH ADD_SUS_PATH_LOOP \
+           ADD_SUS_KSTAT ADD_SUS_KSTAT_STATICALLY UPDATE_SUS_KSTAT \
+           HIDE_SUS_MNTS_FOR_NON_SU_PROCS HIDE_SUS_MNTS_FOR_ALL_PROCS \
+           ADD_TRY_UMOUNT ADD_SUS_MOUNT ADD_SUS_MAP ADD_OPEN_REDIRECT \
+           SET_SDCARD_ROOT_PATH SET_ANDROID_DATA_ROOT_PATH SET_PRIORITY_UID_FILTER; do
+    sym="CMD_SUSFS_$c"
+    grep -rwq "$sym" "$K/include/linux/susfs.h" 2>/dev/null && def=O || def=N
+    grep -rwq "$sym" "$D/" 2>/dev/null && use=O || use=N
+    if   [ "$def" = O ] && [ "$use" = O ]; then v="OK"
+    elif [ "$def" = O ] && [ "$use" = N ]; then v="🚨 IGNORE"
+    elif [ "$def" = N ] && [ "$use" = N ]; then v="absent (version)"
+    else v="??"; fi
+    printf '  %-38s %-5s %-5s %s\n' "$c" "$def" "$use" "$v"
+  done
+
+  echo ""; echo "== 9. OÙ LE FUZZ A ATTERRI (mm/memory.c) =="
+  [ -f "$K/mm/memory.c" ] && python3 - "$K/mm/memory.c" <<'PY'
+import re,sys
+L=open(sys.argv[1],errors='replace').read().split('\n')
+idx=[i for i,l in enumerate(L) if 'CONFIG_KSU_SUSFS' in l and 'ifdef' in l]
+if not idx: print("  aucun bloc SuSFS")
+for i in idx[:4]:
+    j=i
+    while j>0 and not re.match(r'^[A-Za-z_][\w \*]*\w\(', L[j]): j-=1
+    print(f"  bloc l.{i+1} → fonction probable l.{j+1}: {L[j][:70]}")
+PY
+
+  echo ""; echo "== 10. BOOT.IMG =="
+  ls -l "$GITHUB_WORKSPACE/boot-stock.img" "$BOOT" 2>/dev/null
+  [ -n "$IMG" ] && echo "Image    : $(sha256sum "$IMG" | cut -d' ' -f1)"
+  [ -f "$GITHUB_WORKSPACE/verify/kernel" ] && echo "extrait  : $(sha256sum "$GITHUB_WORKSPACE/verify/kernel" | cut -d' ' -f1)"
+
+  echo ""; echo "== 11. DIFF NOYAU (stat) =="
+  git -C "$K" diff --stat 2>/dev/null | tail -22
+
+  echo ""; echo "== 12. ERREURS (si échec) =="
+  head -20 "$O/build-errors.txt" 2>/dev/null || echo "  pas de build-errors.txt"
+
+  echo ""; echo "################ FIN RAPPORT ################"
+  } > "$R" 2>&1
+
+  echo ""; echo "=================================================="
+  echo "📄 RAPPORT À PARTAGER : output/RAPPORT.txt"
+  echo "=================================================="
+  cat "$R"
+  return $rc
+}
+trap rapport EXIT
+# ==================== FIN DU BLOC ====================
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 # Source du driver epinglee sur un commit precis.
