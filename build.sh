@@ -814,8 +814,30 @@ echo "✅ ksud compilé"
 # ==================== 9. REPACK ====================
 cd "$GITHUB_WORKSPACE"
 
-curl -fLo boot-stock.img "https://mirrorbits.lineageos.org/full/kiev/20260920/boot.img"
-curl -fLo dtbo-stock.img "https://mirrorbits.lineageos.org/full/kiev/20260920/dtbo.img" 2>/dev/null || true
+# MODIF REPACK : les URLs mirrorbits.lineageos.org n'étaient plus valides
+# (build cassé au repack). Remplacées par le téléchargement Google Drive
+# déjà utilisé et validé dans le build midori01 + SUS_MAP.
+echo "=== Téléchargement des images depuis Google Drive ==="
+pip install --quiet gdown
+
+BOOT_FILE_ID="${BOOT_FILE_ID:-1AhWuM99TFBEBLHHPzJSjbSh3rKx7UGis}"
+DTBO_FILE_ID="${DTBO_FILE_ID:-11451aa0CCzyVtNTYOK2n6oH6E0PT-2NX}"
+
+gdown "https://drive.google.com/uc?id=${BOOT_FILE_ID}" -O boot-stock.img
+if [ ! -s boot-stock.img ]; then
+    echo "❌ boot-stock.img vide ou absent"
+    ls -lh boot-stock.img 2>/dev/null || true
+    exit 1
+fi
+echo "✅ boot-stock.img téléchargé : $(du -h boot-stock.img | cut -f1)"
+
+gdown "https://drive.google.com/uc?id=${DTBO_FILE_ID}" -O dtbo-stock.img
+if [ ! -s dtbo-stock.img ]; then
+    echo "❌ dtbo-stock.img vide ou absent"
+    ls -lh dtbo-stock.img 2>/dev/null || true
+    exit 1
+fi
+echo "✅ dtbo-stock.img téléchargé : $(du -h dtbo-stock.img | cut -f1)"
 
 mkdir -p repack
 cp boot-stock.img repack/boot.img
