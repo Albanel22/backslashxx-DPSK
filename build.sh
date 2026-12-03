@@ -1,19 +1,39 @@
 #!/bin/bash
 # =============================================================================
-# BUILD : LineageOS 23.2 (Android 16 QPR2) + backslashxx KernelSU + SusFS
+# BUILD : LineageOS 23.2 (Android 16 QPR2) + KernelSU (base backslashxx) + SusFS
 # Appareil : Motorola One 5G Ace (kiev / lito)
 # Kernel   : 4.19.325
 # Source   : LineageOS/android_kernel_motorola_sm8250 (branche lineage-23.2)
-# KernelSU : backslashxx/KernelSU v3.3.0-52
+# KernelSU : kaixenberg/KernelSU, commit 372948b9 (fork, base backslashxx)
+#            -> remplace backslashxx/KernelSU, inaccessible depuis le 404
 # Hooks    : KSU_TAMPER_SYSCALL_TABLE + hooks manuels (sys_reboot)
 # SusFS    : patch cyberc3dr nGKI 4.19 + routage direct dans supercall.c
 # Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
+#
+# MODIFICATIONS PAR RAPPORT A LA VERSION PRECEDENTE (cherche "MODIF KSU-SRC") :
+#   1. Variables KSU_REPO / KSU_SHA + fonction clone_ksu() (commit epingle)
+#   2. Etape 2 : le driver est clone via clone_ksu() (plus de repli silencieux)
+#   3. Etape 8 : les sources de ksud sont clonees via clone_ksu() aussi
 # =============================================================================
 set -e
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-echo "=== BUILD backslashxx KernelSU v3.3.0-52 + SusFS (routage supercall.c) ==="
+# MODIF KSU-SRC : source du driver epinglee sur un commit precis.
+# Ne pas remplacer par une branche : le depot d'origine reecrit son historique.
+KSU_REPO="https://github.com/kaixenberg/KernelSU.git"
+KSU_SHA="372948b9f65f02bead33f54b88a4b8322c3217b8"
+
+clone_ksu() {
+    # $1 = dossier de destination ; echoue (set -e) si le commit est introuvable
+    rm -rf "$1"
+    git init -q "$1"
+    git -C "$1" remote add origin "$KSU_REPO"
+    git -C "$1" fetch --depth=1 origin "$KSU_SHA"
+    git -C "$1" checkout -q FETCH_HEAD
+}
+
+echo "=== BUILD KernelSU (kaixenberg @ 372948b9, base backslashxx) + SusFS (routage supercall.c) ==="
 df -h
 
 # ==================== 0. ENVIRONNEMENT ====================
@@ -87,20 +107,14 @@ if 'get_cred_rcu(cred)' not in content:
 PYEOF
 fi
 
-# ==================== 2. CLONE KERNELSU v3.3.0-52 (backslashxx) ====================
-echo "=== Clone KernelSU v3.3.0-52 (backslashxx) ==="
+# ==================== 2. CLONE KERNELSU (kaixenberg @ commit epingle) ====================
+# MODIF KSU-SRC : remplace le clone de backslashxx/KernelSU + tag v3.3.0-52
+echo "=== Clone KernelSU (kaixenberg @ $KSU_SHA) ==="
 rm -rf drivers/kernelsu /tmp/KernelSU || true
 
-git clone --depth=1 https://github.com/backslashxx/KernelSU.git /tmp/KernelSU
-cd /tmp/KernelSU
-if git fetch --depth=1 origin tag v3.3.0-52 2>/dev/null; then
-    git checkout v3.3.0-52
-    echo "✅ Tag v3.3.0-52 checkout"
-else
-    echo "⚠️ Tag v3.3.0-52 introuvable, utilisation de la branche par défaut"
-fi
-git log --oneline -1
-cd "$GITHUB_WORKSPACE/kernel_sources"
+clone_ksu /tmp/KernelSU
+git -C /tmp/KernelSU log --oneline -1
+echo "✅ Commit $KSU_SHA checkout"
 
 # ==================== 2a. SUSFS nGKI ====================
 echo "=== Préparation SusFS via nGKI_Kernel_Build ==="
@@ -734,13 +748,10 @@ export AARCH64_CLANGXX_PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x8
 export AR_PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot -I$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android"
 
+# MODIF KSU-SRC : ksud est compile depuis le MEME commit que le driver noyau
 rm -rf "$GITHUB_WORKSPACE/ksud-src"
-git clone --depth=1 https://github.com/backslashxx/KernelSU.git "$GITHUB_WORKSPACE/ksud-src"
+clone_ksu "$GITHUB_WORKSPACE/ksud-src"
 cd "$GITHUB_WORKSPACE/ksud-src"
-
-if git fetch --depth=1 origin tag v3.3.0-52 2>/dev/null; then
-    git checkout v3.3.0-52
-fi
 
 if [ "$NEED_BUILD_RS_PATCH" = "1" ]; then
     find "$GITHUB_WORKSPACE/ksud-src" -name "build.rs" -exec sed -i 's/std=gnu23/std=gnu17/g' {} \;
