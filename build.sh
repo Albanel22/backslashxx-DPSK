@@ -548,6 +548,100 @@ echo ""
 echo "═══════════════════════════════════════════════════════════════"
 set -e
 
+# ==================== 2a-sexies. ROUTAGE SUSFS COMPLET (généré) ====================
+echo "=== Génération du routage SusFS complet depuis les headers ==="
+python3 << 'PYEOF_GEN'
+import re, sys
+from pathlib import Path
+
+sc  = Path("/tmp/KernelSU/kernel/supercall/supercall.c")
+text = sc.read_text()
+hdr = Path("include/linux/susfs.h").read_text()
+dfd = Path("include/linux/susfs_def.h").read_text()
+both = hdr + "\n" + dfd
+
+funcs = set(re.findall(r'^\s*(?:extern\s+)?(?:void|int|bool|long|u32|ssize_t)\s+(susfs_[a-z0-9_]+)\s*\(', both, re.M))
+if len(funcs) < 10:
+    funcs = set(re.findall(r'\b(susfs_[a-z0-9_]+)\s*\(', both))
+
+cmds = re.findall(r'^[ \t]*#define[ \t]+(CMD_SUSFS_[A-Z0-9_]+)[ \t]', dfd, re.M)
+if not cmds:
+    cmds = re.findall(r'\b(CMD_SUSFS_[A-Z0-9_]+)\b\s*[=,]', dfd)
+cmds = list(dict.fromkeys(cmds))
+print(f"[i] {len(cmds)} CMD_SUSFS_* definies / {len(funcs)} fonctions susfs_*")
+
+exc = {'SHOW_ENABLED_FEATURES': 'susfs_get_enabled_features',
+       'ADD_SUS_KSTAT_STATICALLY': 'susfs_add_sus_kstat'}
+guard = {
+ 'ADD_SUS_PATH':'CONFIG_KSU_SUSFS_SUS_PATH',
+ 'ADD_SUS_PATH_LOOP':'CONFIG_KSU_SUSFS_SUS_PATH',
+ 'SET_SDCARD_ROOT_PATH':'CONFIG_KSU_SUSFS_SUS_PATH',
+ 'SET_ANDROID_DATA_ROOT_PATH':'CONFIG_KSU_SUSFS_SUS_PATH',
+ 'HIDE_SUS_MNTS_FOR_ALL_PROCS':'CONFIG_KSU_SUSFS_SUS_MOUNT',
+ 'HIDE_SUS_MNTS_FOR_NON_SU_PROCS':'CONFIG_KSU_SUSFS_SUS_MOUNT',
+ 'ADD_SUS_MOUNT':'CONFIG_KSU_SUSFS_SUS_MOUNT',
+ 'ADD_SUS_KSTAT':'CONFIG_KSU_SUSFS_SUS_KSTAT',
+ 'ADD_SUS_KSTAT_STATICALLY':'CONFIG_KSU_SUSFS_SUS_KSTAT',
+ 'UPDATE_SUS_KSTAT':'CONFIG_KSU_SUSFS_SUS_KSTAT',
+ 'SET_UNAME':'CONFIG_KSU_SUSFS_SPOOF_UNAME',
+ 'SET_CMDLINE_OR_BOOTCONFIG':'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG',
+ 'ADD_TRY_UMOUNT':'CONFIG_KSU_SUSFS_TRY_UMOUNT',
+ 'ADD_SUS_MAP':'CONFIG_KSU_SUSFS_SUS_MAP',
+ 'ADD_OPEN_REDIRECT':'CONFIG_KSU_SUSFS_OPEN_REDIRECT',
+}
+
+cases, skipped = [], []
+for c in cmds:
+    suf = c[len('CMD_SUSFS_'):]
+    cands = [exc[suf]] if suf in exc else [
+        'susfs_' + suf.lower(), 'susfs_set_' + suf.lower(),
+        'susfs_get_' + suf.lower(), 'susfs_add_' + suf.lower()]
+    fn = next((f for f in cands if f in funcs), None)
+    if not fn:
+        skipped.append(suf); continue
+    body = f"\t\tcase {c}:\n\t\t\t{fn}(arg);\n\t\t\treturn 0;"
+    g = guard.get(suf)
+    if g:
+        body = f"#ifdef {g}\n{body}\n#endif"
+    cases.append(body)
+
+print(f"[i] {len(cases)} commandes routables")
+print(f"[i] sans fonction trouvee : {skipped}")
+if len(cases) < 10:
+    sys.exit("❌ moins de 10 commandes routables : headers inattendus, arret")
+
+# 1) supprimer les constantes devinées (fallback 0x555...)
+text = re.sub(r'#ifndef (CMD_SUSFS_[A-Z0-9_]+)\n#define \1 0x[0-9a-fA-F]+\n#endif\n', '', text)
+
+# 2) remplacer le switch existant par le switch généré
+if 'switch (cmd) {' not in text:
+    sys.exit("❌ switch (cmd) introuvable dans supercall.c")
+start = text.index('switch (cmd) {')
+i = text.index('{', start)
+depth, j = 0, i
+while j < len(text):
+    if text[j] == '{': depth += 1
+    elif text[j] == '}':
+        depth -= 1
+        if depth == 0: break
+    j += 1
+if depth != 0:
+    sys.exit("❌ accolades du switch non equilibrees")
+
+new = ('switch (cmd) {\n' + '\n'.join(cases) +
+       '\n\t\tdefault:\n\t\t\tpr_info("susfs: commande NON routee 0x%x\\n", cmd);\n\t\t\tbreak;\n\t\t}')
+sc.write_text(text[:i] + new + text[j+1:])
+print(f"[+] switch remplace : {len(cases)} cas")
+PYEOF_GEN
+
+NB_CASES=$(grep -c "case CMD_SUSFS_" /tmp/KernelSU/kernel/supercall/supercall.c || true)
+echo "Cas CMD_SUSFS_ dans supercall.c : $NB_CASES"
+if [ "$NB_CASES" -lt 10 ]; then
+    echo "❌ routage incomplet ($NB_CASES cas)"
+    exit 1
+fi
+echo "✅ Routage SusFS complet en place"
+
 # ==================== 2b. SYMLINK DRIVER ====================
 ln -sf /tmp/KernelSU/kernel drivers/kernelsu
 if [ ! -d "drivers/kernelsu" ]; then
