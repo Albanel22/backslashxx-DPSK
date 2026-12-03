@@ -5,29 +5,34 @@
 # Kernel   : 4.19.325
 # Source   : LineageOS/android_kernel_motorola_sm8250 (branche lineage-23.2)
 # KernelSU : kaixenberg/KernelSU, commit 372948b9 (fork, base backslashxx)
-#            -> remplace backslashxx/KernelSU, inaccessible depuis le 404
 # Hooks    : KSU_TAMPER_SYSCALL_TABLE + hooks manuels (sys_reboot)
 # SusFS    : patch cyberc3dr nGKI 4.19 + routage direct dans supercall.c
-# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
+# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT +
+#            SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
 #
-# MODIFICATIONS PAR RAPPORT A LA VERSION PRECEDENTE (cherche "MODIF KSU-SRC") :
-#   1. Variables KSU_REPO / KSU_SHA + fonction clone_ksu() (commit epingle)
-#   2. Etape 2 : le driver est clone via clone_ksu() (plus de repli silencieux)
-#   3. Etape 8 : les sources de ksud sont clonees via clone_ksu() aussi
-#   4. Etape 4 : base lito-perf_defconfig + fragment (corrige le build qui
-#      perdait toutes les options KSU apres olddefconfig)
+# CORRECTIONS (cherche "CORRECTION") :
+#   C1  set -eo pipefail : un echec de make n'est plus masque par tee
+#   C2  Etape 6b : hook sys_reboot insere UNIQUEMENT dans SYSCALL_DEFINE4(reboot)
+#       + controle du nombre d'appels (l'ancien sed touchait chaque "int ret = 0;")
+#   C3  Etape 9 : boot.img / dtbo.img via Google Drive (gdown) au lieu de
+#       mirrorbits.lineageos.org (404 -> curl 22 -> exit 22). gdown installe
+#       proprement malgre PEP 668, 3 tentatives, verification du magic.
+#   C4  Etape 9 : magiskboot unpack fail-fast (plus de set +e)
+#   C5  Etape 10 : dtbo.img copie sans masquer l'erreur
+#
+# INCHANGE : KSU_REPO / KSU_SHA + clone_ksu(), base lito-perf_defconfig + fragment
 # =============================================================================
-set -e
+set -eo pipefail   # CORRECTION C1
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-# MODIF KSU-SRC : source du driver epinglee sur un commit precis.
+# Source du driver epinglee sur un commit precis.
 # Ne pas remplacer par une branche : le depot d'origine reecrit son historique.
 KSU_REPO="https://github.com/kaixenberg/KernelSU.git"
 KSU_SHA="372948b9f65f02bead33f54b88a4b8322c3217b8"
 
 clone_ksu() {
-    # $1 = dossier de destination ; echoue (set -e) si le commit est introuvable
+    # $1 = dossier de destination ; echoue si le commit est introuvable
     rm -rf "$1"
     git init -q "$1"
     git -C "$1" remote add origin "$KSU_REPO"
@@ -42,7 +47,6 @@ df -h
 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
 sudo apt-get clean
 sudo sed -i 's/azure.archive.ubuntu.com/archive.ubuntu.com/g' /etc/apt/sources.list 2>/dev/null || true
-
 sudo apt-get update
 sudo apt-get install -y bc bison build-essential ccache flex glibc-source libelf-dev \
     libssl-dev libncurses-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
@@ -53,14 +57,12 @@ cd "$GITHUB_WORKSPACE"
 # ==================== 1. CLONAGE DU NOYAU ====================
 git clone https://github.com/LineageOS/android_kernel_motorola_sm8250.git \
     -b lineage-23.2 --depth=1 kernel_sources
-
 cd kernel_sources
 git log --oneline -1
 echo "✅ Kernel cloné"
 
 # ==================== 1b. BACKPORT get_cred_rcu (4.19.325) ====================
 echo "=== Backport de get_cred_rcu ==="
-
 if grep -q "get_cred_rcu" include/linux/cred.h; then
     echo "✅ get_cred_rcu déjà présent"
 else
@@ -75,16 +77,15 @@ if 'get_cred_rcu' not in content:
     match = re.search(pattern, content, re.DOTALL)
     if match:
         insertion = '''
-
 static inline const struct cred *get_cred_rcu(const struct cred *cred)
 {
-    struct cred *nonconst_cred = (struct cred *) cred;
-    if (!cred)
-        return NULL;
-    if (!atomic_long_inc_not_zero(&nonconst_cred->usage))
-        return NULL;
-    validate_creds(cred);
-    return cred;
+	struct cred *nonconst_cred = (struct cred *) cred;
+	if (!cred)
+		return NULL;
+	if (!atomic_long_inc_not_zero(&nonconst_cred->usage))
+		return NULL;
+	validate_creds(cred);
+	return cred;
 }'''
         content = content[:match.end()] + insertion + content[match.end():]
         with open('include/linux/cred.h', 'w') as f:
@@ -109,11 +110,9 @@ if 'get_cred_rcu(cred)' not in content:
 PYEOF
 fi
 
-# ==================== 2. CLONE KERNELSU (kaixenberg @ commit epingle) ====================
-# MODIF KSU-SRC : remplace le clone de backslashxx/KernelSU + tag v3.3.0-52
+# ==================== 2. CLONE KERNELSU ====================
 echo "=== Clone KernelSU (kaixenberg @ $KSU_SHA) ==="
 rm -rf drivers/kernelsu /tmp/KernelSU || true
-
 clone_ksu /tmp/KernelSU
 git -C /tmp/KernelSU log --oneline -1
 echo "✅ Commit $KSU_SHA checkout"
@@ -124,8 +123,8 @@ NGKI_DIR="/tmp/nGKI_Kernel_Build"
 rm -rf "$NGKI_DIR"
 git clone --depth=1 --branch rebase \
     https://github.com/cyberc3dr/nGKI_Kernel_Build.git "$NGKI_DIR"
-SUSFS_PATCH="$NGKI_DIR/Patches/Patch/susfs_patch_to_4.19.patch"
 
+SUSFS_PATCH="$NGKI_DIR/Patches/Patch/susfs_patch_to_4.19.patch"
 if [ ! -f "$SUSFS_PATCH" ]; then
     echo "❌ Patch nGKI SusFS 4.19 introuvable"
     exit 1
@@ -138,6 +137,7 @@ set -e
 
 REJECTS=$(find . -type f -name '*.rej' -print)
 SUSFS_FIX_PATCH="${SUSFS_FIX_PATCH:-$SCRIPT_DIR/susfs_kiev_lito_fix.patch}"
+
 if [ "$SUSFS_PATCH_RC" -ne 0 ] || [ -n "$REJECTS" ]; then
     if [ ! -f "$SUSFS_FIX_PATCH" ]; then
         echo "❌ Rejets SusFS + correctif absent: $SUSFS_FIX_PATCH"
@@ -151,15 +151,16 @@ if [ "$SUSFS_PATCH_RC" -ne 0 ] || [ -n "$REJECTS" ]; then
     }
     find . -type f \( -name '*.rej' -o -name '*.orig' \) -delete
 fi
-
 find . -type f -name '*.orig' -delete
 
 # --- Fix include susfs_def.h dans fs/stat.c ---
 python3 - <<'PYEOF_STAT'
 from pathlib import Path
+
 path = Path("fs/stat.c")
 text = path.read_text()
 include = "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n"
+
 if "#include <linux/susfs_def.h>" not in text:
     marker = "#include <asm/unistd.h>\n"
     if marker in text:
@@ -171,10 +172,12 @@ PYEOF_STAT
 # --- Fix susfs_run_sus_path_loop global ---
 python3 - <<'PYEOF_SYMBOL'
 from pathlib import Path
+
 path = Path("fs/susfs.c")
 text = path.read_text()
 old = "static void susfs_run_sus_path_loop(void)"
 new = "void susfs_run_sus_path_loop(void)"
+
 if old in text:
     text = text.replace(old, new, 1)
     path.write_text(text)
@@ -187,7 +190,6 @@ echo "✅ Patch SusFS nGKI appliqué"
 
 # ==================== 2a-ter. DÉFINITIONS MANQUANTES SUSFS ====================
 echo "=== Ajout des définitions manquantes SuSFS ==="
-
 if [ ! -f "fs/susfs.c" ]; then
     echo "❌ fs/susfs.c introuvable"
     exit 1
@@ -199,12 +201,10 @@ import re
 
 path = Path("fs/susfs.c")
 text = path.read_text()
-original_len = len(text)
 added = []
 
 if not re.search(r'^bool\s+susfs_is_current_ksu_domain\s*\(void\)', text, re.MULTILINE):
     text += '''
-
 /* ═══ SUSFS_FIX: susfs_is_current_ksu_domain ═══ */
 bool susfs_is_current_ksu_domain(void)
 {
@@ -217,7 +217,6 @@ EXPORT_SYMBOL(susfs_is_current_ksu_domain);
 
 if not re.search(r'^u32\s+susfs_ksu_sid\b', text, re.MULTILINE):
     text += '''
-
 /* ═══ SUSFS_FIX: susfs_ksu_sid ═══ */
 u32 susfs_ksu_sid = 0;
 EXPORT_SYMBOL(susfs_ksu_sid);
@@ -226,7 +225,6 @@ EXPORT_SYMBOL(susfs_ksu_sid);
 
 if not re.search(r'^u32\s+susfs_priv_app_sid\b', text, re.MULTILINE):
     text += '''
-
 /* ═══ SUSFS_FIX: susfs_priv_app_sid ═══ */
 u32 susfs_priv_app_sid = 0;
 EXPORT_SYMBOL(susfs_priv_app_sid);
@@ -245,9 +243,8 @@ for sym in susfs_is_current_ksu_domain susfs_ksu_sid susfs_priv_app_sid; do
 done
 echo "✅ Toutes les définitions présentes"
 
-# ==================== 2a-quater. AJOUT SHOW_VERSION + SHOW_VARIANT ====================
+# ==================== 2a-quater. SHOW_VERSION + SHOW_VARIANT ====================
 echo "=== Ajout de susfs_show_version et susfs_show_variant ==="
-
 python3 << 'PYEOF_SHOW'
 from pathlib import Path
 
@@ -256,47 +253,41 @@ text = path.read_text()
 added = []
 
 if 'susfs_show_version' not in text:
-    text += '''
-
+    text += r'''
 /* ═══ SUSFS_FIX: susfs_show_version ═══ */
 void susfs_show_version(void __user **user_info) {
 	struct st_susfs_version info = {0};
-
 	if (copy_from_user(&info, (struct st_susfs_version __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
 		goto out_copy_to_user;
 	}
-
 	strscpy(info.susfs_version, SUSFS_VERSION, SUSFS_MAX_VERSION_BUFSIZE-1);
 	info.err = 0;
 out_copy_to_user:
 	if (copy_to_user((struct st_susfs_version __user*)*user_info, &info, sizeof(info))) {
 		info.err = -EFAULT;
 	}
-	SUSFS_LOGI("CMD_SUSFS_SHOW_VERSION -> ret: %d\\n", info.err);
+	SUSFS_LOGI("CMD_SUSFS_SHOW_VERSION -> ret: %d\n", info.err);
 }
 '''
     added.append("susfs_show_version")
 
 if 'susfs_show_variant' not in text:
-    text += '''
-
+    text += r'''
 /* ═══ SUSFS_FIX: susfs_show_variant ═══ */
 void susfs_show_variant(void __user **user_info) {
 	struct st_susfs_variant info = {0};
-
 	if (copy_from_user(&info, (struct st_susfs_variant __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
 		goto out_copy_to_user;
 	}
-
 	strscpy(info.susfs_variant, SUSFS_VARIANT, SUSFS_MAX_VERSION_BUFSIZE-1);
 	info.err = 0;
 out_copy_to_user:
 	if (copy_to_user((struct st_susfs_variant __user*)*user_info, &info, sizeof(info))) {
 		info.err = -EFAULT;
 	}
-	SUSFS_LOGI("CMD_SUSFS_SHOW_VARIANT -> ret: %d\\n", info.err);
+	SUSFS_LOGI("CMD_SUSFS_SHOW_VARIANT -> ret: %d\n", info.err);
 }
 '''
     added.append("susfs_show_variant")
@@ -314,9 +305,7 @@ echo "✅ susfs_show_version et susfs_show_variant présents"
 
 # ==================== 2a-quinquies. ROUTAGE SUSFS DANS supercall.c ====================
 echo "=== Ajout du routage SusFS dans supercall.c (méthode directe) ==="
-
 SUPERCALL_C="/tmp/KernelSU/kernel/supercall/supercall.c"
-
 if [ ! -f "$SUPERCALL_C" ]; then
     echo "❌ supercall.c introuvable: $SUPERCALL_C"
     exit 1
@@ -345,7 +334,7 @@ if '#include <linux/susfs_def.h>' not in text:
         added.append("includes SusFS")
         print("[+] Includes SusFS ajoutés")
 
-# ═══ 2. AJOUTER UN FALLBACK LOCAL DES CONSTANTES SUSFS ═══
+# ═══ 2. FALLBACK LOCAL DES CONSTANTES SUSFS ═══
 if 'CMD_SUSFS_SHOW_VERSION' not in text.split('int ksu_handle_sys_reboot')[0]:
     print("[i] Constantes SusFS non trouvées avant la fonction, ajout de fallback local")
     func_match = re.search(r'(int ksu_handle_sys_reboot\s*\([^)]*\)\s*\{)', text)
@@ -372,19 +361,18 @@ if 'CMD_SUSFS_SHOW_VERSION' not in text.split('int ksu_handle_sys_reboot')[0]:
 #define CMD_SUSFS_SHOW_VARIANT 0x555e3
 #endif
 #endif
-
 '''
         text = text[:func_match.start()] + local_defs + text[func_match.start():]
         added.append("fallback constantes SusFS")
         print("[+] Fallback local des constantes ajouté")
 
 # ═══ 3. INSÉRER LE ROUTAGE ═══
-susfs_routing = '''
+susfs_routing = r'''
 #ifdef CONFIG_KSU_SUSFS
 	/* ═══ Routage SusFS (direct dans supercall.c) ═══ */
-	pr_info("SUSFS_ROUTING_C: magic1=0x%x magic2=0x%x cmd=0x%x\\n", magic1, magic2, cmd);
+	pr_info("SUSFS_ROUTING_C: magic1=0x%x magic2=0x%x cmd=0x%x\n", magic1, magic2, cmd);
 	if (magic2 == 0xFAFAFAFA) {
-		pr_info("SUSFS_ROUTING_C: detected SUSFS_MAGIC, switching on cmd=0x%x\\n", cmd);
+		pr_info("SUSFS_ROUTING_C: detected SUSFS_MAGIC, switching on cmd=0x%x\n", cmd);
 		switch (cmd) {
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 		case CMD_SUSFS_ADD_SUS_PATH:
@@ -407,7 +395,7 @@ susfs_routing = '''
 			susfs_show_variant(arg);
 			return 0;
 		default:
-			pr_info("susfs: unknown command 0x%x\\n", cmd);
+			pr_info("susfs: unknown command 0x%x\n", cmd);
 			break;
 		}
 		return 0;
@@ -417,7 +405,6 @@ susfs_routing = '''
 
 pattern = r'(\s*)toolkit_handle_sys_reboot\(magic1, magic2, cmd, arg\);'
 match = re.search(pattern, text)
-
 if match:
     indent = match.group(1)
     text = text[:match.start()] + susfs_routing + '\n' + indent + 'toolkit_handle_sys_reboot(magic1, magic2, cmd, arg);' + text[match.end():]
@@ -432,7 +419,6 @@ if text != original:
 else:
     print("[!] AUCUNE MODIFICATION")
 
-# ═══ DEBUG ═══
 print("")
 print("=== DEBUG supercall.c ===")
 if 'SUSFS_ROUTING_C' in text:
@@ -455,52 +441,41 @@ else
     exit 1
 fi
 
-# ═══════════════════════════════════════════════════════════════
-# VÉRIFICATION FINALE
-# ═══════════════════════════════════════════════════════════════
 set +e
-
 echo ""
 echo "═══════════════════════════════════════════════════════════════"
 echo "=== VÉRIFICATION FINALE supercall.c ==="
 echo "═══════════════════════════════════════════════════════════════"
-
 echo ""
 echo "=== 1. Routage SUSFS_ROUTING_C présent ? ==="
 grep -n "SUSFS_ROUTING_C" "$SUPERCALL_C" 2>/dev/null
-
 echo ""
 echo "=== 2. Constantes SusFS définies ? ==="
 grep -n "CMD_SUSFS_SHOW_VERSION\|CMD_SUSFS_ADD_SUS_PATH" "$SUPERCALL_C" 2>/dev/null | head -10
-
 echo ""
 echo "=== 3. Contenu de ksu_handle_sys_reboot (30 lignes) ==="
 grep -n -A30 "int ksu_handle_sys_reboot" "$SUPERCALL_C" 2>/dev/null | head -40
-
 echo ""
 echo "═══════════════════════════════════════════════════════════════"
-
 set -e
 
 # ==================== 2b. SYMLINK DRIVER ====================
 ln -sf /tmp/KernelSU/kernel drivers/kernelsu
-
 if [ ! -d "drivers/kernelsu" ]; then
     echo "❌ Symlink ÉCHOUÉ"
     exit 1
 fi
 echo "✅ Symlink OK"
 
-# Kconfig SusFS
 python3 - <<'PYEOF_KCONFIG'
 from pathlib import Path
 
 path = Path("/tmp/KernelSU/kernel/Kconfig")
 text = path.read_text()
 marker = "\nconfig KSU_SUSFS\n"
+
 if marker not in text:
     block = r'''
-
 config KSU_SUSFS
 	bool "SUSFS core (nGKI 4.19)"
 	depends on KSU
@@ -581,13 +556,8 @@ export ARCH=arm64
 export SUBARCH=arm64
 export CROSS_COMPILE=aarch64-linux-gnu-
 export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-
 mkdir -p out
 
-# MODIF CONFIG : l'ancien `find ... | head -1` pouvait choisir le FRAGMENT
-# debug-lito-kiev.config comme base, ce qui donnait une config quasi vide
-# (sans SECURITY/SELINUX) et faisait disparaitre toutes les options KSU.
-# On utilise maintenant le defconfig complet + le fragment par-dessus.
 CONFIG_NAME="vendor/lito-perf_defconfig"
 OVERLAY_CONFIG="vendor/ext_config/debug-lito-kiev.config"
 echo "Config de base   : $CONFIG_NAME"
@@ -595,7 +565,6 @@ echo "Fragment overlay : $OVERLAY_CONFIG"
 
 make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
     $CONFIG_NAME $OVERLAY_CONFIG
-
 make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
     olddefconfig
 
@@ -608,10 +577,10 @@ for dep in SECURITY SECURITY_SELINUX SECCOMP; do
         ./scripts/config --file out/.config --enable "$dep"
     fi
 done
+
 ./scripts/config --file out/.config --disable CPU_BIG_ENDIAN
 
 set +e
-
 ./scripts/config --file out/.config \
     --enable KSU \
     --disable KSU_HACK_ARM64_BRANCH_LINK \
@@ -638,32 +607,27 @@ set +e
     --disable KPROBE_EVENTS \
     --enable THREAD_INFO_IN_TASK \
     --disable CC_WERROR
-
 set -e
 
 echo "=== Config KernelSU ==="
 grep "CONFIG_KSU" out/.config || echo "⚠️ Aucune option KSU"
-
 make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 olddefconfig
 
 echo "=== Config finale ==="
-# MODIF CONFIG : sans ce garde-fou, grep sans resultat arretait le script en silence (set -e)
 if ! grep "CONFIG_KSU" out/.config; then
     echo "❌ Aucune option KSU dans out/.config apres olddefconfig"
     echo "--- dependances declarees dans le Kconfig du driver ---"
-    grep -n "depends on\|select\|^config KSU$" /tmp/KernelSU/kernel/Kconfig | head -30
+    grep -n "depends on\|select\|^config KSU$" /tmp/KernelSU/kernel/Kconfig | head -30 || true
     echo "--- SECURITY / SELINUX / SECCOMP / OVERLAY_FS ---"
-    grep -E "^(# )?CONFIG_(SECURITY|SECURITY_SELINUX|SECCOMP|OVERLAY_FS)[= ]" out/.config
+    grep -E "^(# )?CONFIG_(SECURITY|SECURITY_SELINUX|SECCOMP|OVERLAY_FS)[= ]" out/.config || true
     exit 1
 fi
 
-# Vérification des options essentielles
 grep -q '^CONFIG_KSU_SUSFS=y$' out/.config || { echo "❌ KSU_SUSFS pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config || { echo "❌ KSU_SUSFS_SUS_PATH pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' out/.config || { echo "❌ KSU_SUSFS_ENABLE_LOG pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y$' out/.config || { echo "❌ KSU_TAMPER_SYSCALL_TABLE pas activé"; exit 1; }
 
-# Vérification des nouvelles options progressives
 for symbol in \
     KSU_SUSFS_SUS_MOUNT \
     KSU_SUSFS_SUS_KSTAT \
@@ -678,7 +642,6 @@ for symbol in \
     fi
 done
 
-# Vérification que les options risquées sont toujours désactivées
 for symbol in \
     KSU_SUSFS_OPEN_REDIRECT \
     KSU_SUSFS_SUS_MAP; do
@@ -688,13 +651,13 @@ for symbol in \
     fi
 done
 
-# Vérification que HIDE_KSU_SUSFS_SYMBOLS est bien activé
 if grep -q "^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y$" out/.config; then
     echo "✅ CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS activé"
 else
     echo "❌ CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS manquant"
     exit 1
 fi
+
 echo "✅ Profil validé : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG"
 
 # ==================== 5. PATCH SIGNATURES MODULE ====================
@@ -704,47 +667,76 @@ sed -i 's/if (!check_version(/if (0 \&\& !check_version(/g' kernel/module.c
 echo "=== Patch tactile ==="
 if [ -f "techpack/display/msm/msm_drv.c" ]; then
     if ! grep -q "panel_register_notifier" techpack/display/msm/msm_drv.c; then
-        printf "\n/* --- Début Patch Tactile --- */\n#include <linux/notifier.h>\n#include <linux/module.h>\nstatic BLOCKING_NOTIFIER_HEAD(motorola_panel_notifier_list);\nint panel_register_notifier(struct notifier_block *nb) {\n    return blocking_notifier_chain_register(&motorola_panel_notifier_list, nb);\n}\nEXPORT_SYMBOL(panel_register_notifier);\nint panel_unregister_notifier(struct notifier_block *nb) {\n    return blocking_notifier_chain_unregister(&motorola_panel_notifier_list, nb);\n}\nEXPORT_SYMBOL(panel_unregister_notifier);\nvoid touch_set_state(int state) { return; }\nEXPORT_SYMBOL(touch_set_state);\n/* --- Fin Patch Tactile --- */\n" >> techpack/display/msm/msm_drv.c
+        printf "\n/* --- Début Patch Tactile --- */\n#include <linux/notifier.h>\n#include <linux/module.h>\nstatic BLOCKING_NOTIFIER_HEAD(motorola_panel_notifier_list);\nint panel_register_notifier(struct notifier_block *nb) {\nreturn blocking_notifier_chain_register(&motorola_panel_notifier_list, nb);\n}\nEXPORT_SYMBOL(panel_register_notifier);\nint panel_unregister_notifier(struct notifier_block *nb) {\nreturn blocking_notifier_chain_unregister(&motorola_panel_notifier_list, nb);\n}\nEXPORT_SYMBOL(panel_unregister_notifier);\nvoid touch_set_state(int state) { return; }\nEXPORT_SYMBOL(touch_set_state);\n/* --- Fin Patch Tactile --- */\n" >> techpack/display/msm/msm_drv.c
         echo "✅ Patch tactile appliqué"
     fi
 fi
 
 # ==================== 6b. HOOKS MANUELS KERNELSU ====================
+# CORRECTION C2 : insertion ciblee dans SYSCALL_DEFINE4(reboot...) uniquement.
+# L'ancien sed inserait apres CHAQUE "int ret = 0;" du fichier.
 echo "=== Application des hooks manuels KernelSU ==="
+python3 - <<'PYEOF_REBOOT'
+from pathlib import Path
+import re
 
-if ! grep -q "ksu_handle_sys_reboot" kernel/reboot.c; then
-    sed -i '/SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,/i\
-#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\
-extern int ksu_handle_sys_reboot(int, int, unsigned int, void __user **);\
-#endif' kernel/reboot.c
+path = Path("kernel/reboot.c")
+text = path.read_text()
 
-    sed -i '/int ret = 0;/a\
-#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\
-\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\
-#endif' kernel/reboot.c
+if "ksu_handle_sys_reboot" in text:
+    print("✅ Hook sys_reboot déjà présent")
+    raise SystemExit(0)
 
-    echo "✅ Hook sys_reboot inséré"
-else
-    echo "✅ Hook sys_reboot déjà présent"
+m = re.search(r'SYSCALL_DEFINE4\(reboot,[^)]*\)\s*\{', text)
+if not m:
+    raise SystemExit("❌ SYSCALL_DEFINE4(reboot...) introuvable dans kernel/reboot.c")
+
+r = re.search(r'[ \t]*int ret = 0;[^\n]*\n', text[m.end():])
+if not r:
+    raise SystemExit("❌ 'int ret = 0;' introuvable dans la fonction reboot")
+
+hook = ("#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\n"
+        "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+        "#endif\n")
+pos = m.end() + r.end()
+text = text[:pos] + hook + text[pos:]
+
+decl = ("#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\n"
+        "extern int ksu_handle_sys_reboot(int, int, unsigned int, void __user **);\n"
+        "#endif\n")
+text = text[:m.start()] + decl + text[m.start():]
+
+path.write_text(text)
+print("✅ Hook sys_reboot inséré (fonction reboot uniquement)")
+PYEOF_REBOOT
+
+NB_HOOKS=$(grep -c "ksu_handle_sys_reboot(magic1" kernel/reboot.c || true)
+if [ "$NB_HOOKS" != "1" ]; then
+    echo "❌ $NB_HOOKS appel(s) du hook sys_reboot au lieu de 1"
+    grep -n "ksu_handle_sys_reboot" kernel/reboot.c || true
+    exit 1
 fi
-
-grep -c "ksu_handle_sys_reboot" kernel/reboot.c || echo "sys_reboot: absent"
+echo "✅ Hook sys_reboot : 1 appel, bien placé"
 
 # ==================== 7. COMPILATION ====================
+# CORRECTION C1 : avec pipefail, un echec de make n'est plus avale par tee.
 echo "=== Compilation du noyau ==="
-make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
-    -j$(nproc) Image 2>&1 | tee build.log
+if ! make O=out LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
+        -j"$(nproc)" Image 2>&1 | tee build.log; then
+    echo "❌ BUILD FAILED (make a renvoyé une erreur)"
+    grep -i "error:" build.log | head -50 || true
+    exit 1
+fi
 
 if [ ! -f "out/arch/arm64/boot/Image" ]; then
-    echo "❌ BUILD FAILED"
-    grep -i "error:" build.log | head -50
+    echo "❌ BUILD FAILED : Image absent"
+    grep -i "error:" build.log | head -50 || true
     exit 1
 fi
 echo "✅ Compilation noyau réussie"
 
 # ==================== 8. COMPILATION KSUD ====================
 cd "$GITHUB_WORKSPACE"
-
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 rustup target add aarch64-linux-android
@@ -768,15 +760,13 @@ else
 fi
 
 unzip -q "$NDK_ZIP"
-NDK_DIR=$(ls -d android-ndk-* 2>/dev/null | head -1)
-
+NDK_DIR=$(ls -d android-ndk-* 2>/dev/null | head -1 || true)
 export ANDROID_NDK_ROOT="$GITHUB_WORKSPACE/$NDK_DIR"
 export AARCH64_CLANG_PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
 export AARCH64_CLANGXX_PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
 export AR_PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot -I$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android"
 
-# MODIF KSU-SRC : ksud est compile depuis le MEME commit que le driver noyau
 rm -rf "$GITHUB_WORKSPACE/ksud-src"
 clone_ksu "$GITHUB_WORKSPACE/ksud-src"
 cd "$GITHUB_WORKSPACE/ksud-src"
@@ -805,17 +795,72 @@ BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android = "$BINDGEN_EXTRA_CLANG_ARGS_aarc
 EOF
 
 cargo build --release --target aarch64-linux-android
-
 KSUD_BINARY="$GITHUB_WORKSPACE/ksud-src/target/aarch64-linux-android/release/ksud"
 cp "$KSUD_BINARY" "$GITHUB_WORKSPACE/ksud"
 chmod 755 "$GITHUB_WORKSPACE/ksud"
 echo "✅ ksud compilé"
 
 # ==================== 9. REPACK ====================
+# CORRECTION C3 : Google Drive au lieu de mirrorbits (404 -> curl 22).
 cd "$GITHUB_WORKSPACE"
 
-curl -fLo boot-stock.img "https://mirrorbits.lineageos.org/full/kiev/20260920/boot.img"
-curl -fLo dtbo-stock.img "https://mirrorbits.lineageos.org/full/kiev/20260920/dtbo.img" 2>/dev/null || true
+echo "=== Téléchargement des images depuis Google Drive ==="
+
+BOOT_FILE_ID="${BOOT_FILE_ID:-1AhWuM99TFBEBLHHPzJSjbSh3rKx7UGis}"
+DTBO_FILE_ID="${DTBO_FILE_ID:-11451aa0CCzyVtNTYOK2n6oH6E0PT-2NX}"
+
+# --- gdown : installation compatible PEP 668 (ubuntu-24.04) ---
+if python3 -m pip install --quiet --upgrade --user gdown 2>/dev/null; then
+    GDOWN="python3 -m gdown"
+elif python3 -m pip install --quiet --upgrade --user --break-system-packages gdown; then
+    GDOWN="python3 -m gdown"
+else
+    echo "[i] pip système verrouillé, repli sur un venv"
+    sudo apt-get install -y python3-venv
+    python3 -m venv /tmp/gdown-venv
+    /tmp/gdown-venv/bin/pip install --quiet --upgrade gdown
+    GDOWN="/tmp/gdown-venv/bin/gdown"
+fi
+$GDOWN --version
+
+# --- téléchargement avec retries ---
+gdrive_fetch() {          # $1 = file id, $2 = destination
+    local id="$1" out="$2" try
+    for try in 1 2 3; do
+        rm -f "$out"
+        if $GDOWN "https://drive.google.com/uc?id=${id}" -O "$out" && [ -s "$out" ]; then
+            return 0
+        fi
+        echo "⚠️ tentative $try échouée pour $out"
+        sleep 5
+    done
+    return 1
+}
+
+# --- garde-fou : une page HTML ne doit pas passer pour une image ---
+check_magic() {           # $1 = fichier, $2 = magics hex (virgule), $3 = label
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+path, magics, label = sys.argv[1], sys.argv[2].split(','), sys.argv[3]
+with open(path, 'rb') as f:
+    head = f.read(64)
+for m in magics:
+    if head.startswith(bytes.fromhex(m)):
+        print(f"OK {label} : magic {m}")
+        sys.exit(0)
+print(f"ERREUR {label} : magic inattendu {head[:8]!r}")
+print("   debut du fichier :", head[:64])
+sys.exit(1)
+PY
+}
+
+gdrive_fetch "$BOOT_FILE_ID" boot-stock.img || { echo "❌ boot.img : téléchargement échoué (partage / quota / ID)"; exit 1; }
+check_magic boot-stock.img 414e44524f494421 "boot-stock.img"
+echo "✅ boot-stock.img : $(du -h boot-stock.img | cut -f1)"
+
+gdrive_fetch "$DTBO_FILE_ID" dtbo-stock.img || { echo "❌ dtbo.img : téléchargement échoué (partage / quota / ID)"; exit 1; }
+check_magic dtbo-stock.img d7b7ab1e,d00dfeed "dtbo-stock.img"
+echo "✅ dtbo-stock.img : $(du -h dtbo-stock.img | cut -f1)"
 
 mkdir -p repack
 cp boot-stock.img repack/boot.img
@@ -824,11 +869,13 @@ unzip -q Magisk-v27.0.apk lib/x86_64/libmagiskboot.so
 mv lib/x86_64/libmagiskboot.so repack/magiskboot
 chmod +x repack/magiskboot
 rm -rf Magisk-v27.0.apk lib/
-
 cd repack
-set +e
-./magiskboot unpack boot.img
-set -e
+
+# CORRECTION C4 : unpack fail-fast
+if ! ./magiskboot unpack boot.img; then
+    echo "❌ magiskboot unpack a échoué"
+    exit 1
+fi
 
 cp "$GITHUB_WORKSPACE/kernel_sources/out/arch/arm64/boot/Image" kernel
 
@@ -853,7 +900,8 @@ cd ..
 # ==================== 10. SORTIE ====================
 mkdir -p output
 cp final_boot.img output/Backslashxx-SuSFS-IOCTL-boot.img
-cp dtbo-stock.img output/dtbo.img 2>/dev/null || true
+# CORRECTION C5 : dtbo valide des l'etape 9, on ne masque plus l'echec
+cp dtbo-stock.img output/dtbo.img
 cp kernel_sources/build.log output/
 cp "$GITHUB_WORKSPACE/ksud" output/ksud 2>/dev/null || true
 
