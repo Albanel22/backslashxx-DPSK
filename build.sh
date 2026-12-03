@@ -7,13 +7,22 @@
 # KernelSU : midori01/KernelSU (branche xx)
 # Hooks    : KSU_TAMPER_SYSCALL_TABLE + hooks manuels (sys_reboot)
 # SusFS    : patch cyberc3dr nGKI 4.19 + routage natif supercall.c + stubs
-# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
+# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + SPOOF_UNAME
+#            + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
+#            + SUS_MAP  <-- AJOUTE dans cette version
+#
+# MODIFICATIONS PAR RAPPORT A LA VERSION PRECEDENTE (cherche "MODIF SUS_MAP") :
+#   1. Sonde SUS_MAP apres le patch SuSFS (resultat dans output/probe-sus-map.txt)
+#   2. Avertissement quand un stub vide est genere
+#   3. CONFIG_KSU_SUSFS_SUS_MAP active (etape 4.4)
+#   4. Verification finale : SUS_MAP devient OBLIGATOIRE (et non plus interdit)
+#   5. La sonde est copiee dans output/
 # =============================================================================
 set -e
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-echo "=== BUILD midori01 KernelSU (xx) + SusFS (routage natif + stubs) ==="
+echo "=== BUILD midori01 KernelSU (xx) + SusFS + SUS_MAP (routage natif + stubs) ==="
 df -h
 
 # ==================== 0. ENVIRONNEMENT ====================
@@ -163,6 +172,33 @@ elif new in text:
 PYEOF_SYMBOL
 
 echo "✅ Patch SusFS nGKI appliqué"
+
+# ==================== 2a-bis. SONDE SUS_MAP (MODIF SUS_MAP) ====================
+# Informatif seulement : ne fait jamais échouer le build.
+# Montre si le patch noyau pose bien les hooks SUS_MAP, si le Kconfig du
+# driver connait l'option, et si le driver sait traiter la commande.
+echo "=== SONDE SUS_MAP ==="
+PROBE_FILE="$GITHUB_WORKSPACE/kernel_sources/probe-sus-map.txt"
+{
+    echo "--- [1] fichiers du noyau qui mentionnent SUS_MAP (hooks) ---"
+    grep -rln "SUS_MAP" fs mm include kernel 2>/dev/null || true
+    echo
+    echo "--- [2] lignes SUS_MAP dans fs/proc/task_mmu.c ---"
+    grep -n "SUS_MAP\|sus_map" fs/proc/task_mmu.c 2>/dev/null || echo "(aucune)"
+    echo
+    echo "--- [3] lignes SUS_MAP / sus_map dans fs/susfs.c ---"
+    grep -n "SUS_MAP\|sus_map" fs/susfs.c 2>/dev/null | head -30 || true
+    echo
+    echo "--- [4] Kconfig du driver (midori01 xx) ---"
+    grep -n "SUS_MAP" /tmp/KernelSU/kernel/Kconfig 2>/dev/null || echo "(AUCUNE entree SUS_MAP dans le Kconfig du driver)"
+    echo
+    echo "--- [5] supercall.c du driver ---"
+    grep -n "sus_map\|SUS_MAP" /tmp/KernelSU/kernel/supercall/supercall.c 2>/dev/null | head -20 || echo "(aucune)"
+    echo
+    echo "--- [6] rejets restants ---"
+    find . -type f -name '*.rej' -print 2>/dev/null || true
+} 2>&1 | tee "$PROBE_FILE"
+echo "=== FIN SONDE SUS_MAP ==="
 
 # ==================== 2a-ter. DÉFINITIONS MANQUANTES SUSFS ====================
 echo "=== Ajout des définitions manquantes SuSFS ==="
@@ -366,6 +402,13 @@ done
 
 if [ "${#MISSING_FNS[@]}" -gt 0 ]; then
     echo "=== Ajout de stubs weak pour les fonctions susfs_* manquantes ==="
+    # MODIF SUS_MAP : avertissement explicite, un stub est une fonction VIDE
+    for fn in "${MISSING_FNS[@]}"; do
+        echo "⚠️ STUB VIDE (ne fait rien) : $fn"
+        case "$fn" in
+            *sus_map*) echo "❌ ATTENTION : $fn est une fonction SUS_MAP, le stub ne cachera RIEN" ;;
+        esac
+    done
     python3 - "${MISSING_FNS[@]}" << 'PYEOF_STUBS'
 from pathlib import Path
 import re
@@ -439,7 +482,7 @@ if [ -d "/tmp/KernelSU/kernel/hook" ]; then
     ls /tmp/KernelSU/kernel/hook/
 fi
 
-# ==================== 4. CONFIGURATION (CORRIGÉE) ====================
+# ==================== 4. CONFIGURATION ====================
 export ARCH=arm64
 export SUBARCH=arm64
 export CROSS_COMPILE=aarch64-linux-gnu-
@@ -477,6 +520,7 @@ done
 ./scripts/config --file out/.config --disable CPU_BIG_ENDIAN
 
 # --- 4.4 : applique les options KernelSU/SUSFS APRÈS olddefconfig ---
+# MODIF SUS_MAP : KSU_SUSFS_SUS_MAP est maintenant --enable (avant : --disable)
 ./scripts/config --file out/.config \
     --enable KSU \
     --enable SECURITY_SELINUX \
@@ -496,7 +540,7 @@ done
     --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
     --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
     --disable KSU_SUSFS_OPEN_REDIRECT \
-    --disable KSU_SUSFS_SUS_MAP \
+    --enable KSU_SUSFS_SUS_MAP \
     --enable KALLSYMS \
     --enable KALLSYMS_ALL \
     --disable KPROBES \
@@ -527,23 +571,27 @@ grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config || { echo "❌ KSU_SUSFS_SUS
 grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' out/.config || { echo "❌ KSU_SUSFS_ENABLE_LOG pas activé"; exit 1; }
 grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y$' out/.config || { echo "❌ KSU_TAMPER_SYSCALL_TABLE pas activé"; exit 1; }
 
+# MODIF SUS_MAP : SUS_MAP ajouté à la liste des options OBLIGATOIRES.
+# Si olddefconfig l'a retiré (option absente du Kconfig), le build s'arrête ici
+# avec un message clair au lieu de produire un noyau sans SUS_MAP.
 for symbol in \
     KSU_SUSFS_SUS_MOUNT \
     KSU_SUSFS_SUS_KSTAT \
     KSU_SUSFS_SPOOF_UNAME \
     KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-    KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; do
+    KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+    KSU_SUSFS_SUS_MAP; do
     if grep -q "^CONFIG_${symbol}=y$" out/.config; then
         echo "✅ CONFIG_${symbol} activé"
     else
-        echo "❌ CONFIG_${symbol} manquant"
+        echo "❌ CONFIG_${symbol} manquant (voir output/probe-sus-map.txt dans le log ci-dessus)"
         exit 1
     fi
 done
 
+# MODIF SUS_MAP : SUS_MAP retiré de cette liste (seul OPEN_REDIRECT reste interdit)
 for symbol in \
-    KSU_SUSFS_OPEN_REDIRECT \
-    KSU_SUSFS_SUS_MAP; do
+    KSU_SUSFS_OPEN_REDIRECT; do
     if grep -q "^CONFIG_${symbol}=y$" out/.config; then
         echo "❌ CONFIG_${symbol} ne doit pas être activé"
         exit 1
@@ -746,10 +794,12 @@ echo "✅ Repack terminé : $(du -h final_boot.img | cut -f1)"
 
 # ==================== 10. SORTIE ====================
 mkdir -p output
-cp final_boot.img output/Backslashxx-SuSFS-IOCTL-boot.img
+cp final_boot.img output/Backslashxx-SuSFS-SUSMAP-boot.img
 cp dtbo-stock.img output/dtbo.img 2>/dev/null || true
 cp kernel_sources/build.log output/
 cp "$GITHUB_WORKSPACE/ksud" output/ksud 2>/dev/null || true
+# MODIF SUS_MAP : la sonde est copiée dans output/
+cp kernel_sources/probe-sus-map.txt output/ 2>/dev/null || true
 
 # ==================== 10b. MODULE USERSPACE SUSFS ====================
 echo "=== Module userspace SusFS ==="
