@@ -1,11 +1,11 @@
 #!/bin/bash
 # =============================================================================
-# BUILD : LineageOS 23.2 (Android 16 QPR2) + KernelSU (base backslashxx) + SusFS
+# BUILD : LineageOS 23.2 (Android 16 QPR2) + KernelSU (base RexxSU) + SusFS
 # Appareil : Motorola One 5G Ace (kiev / lito)
 # Kernel   : 4.19.325
 # Source   : LineageOS/android_kernel_motorola_sm8250 (branche lineage-23.2)
-# KernelSU : kaixenberg/KernelSU, commit 372948b9 (fork, base backslashxx)
-#            -> remplace backslashxx/KernelSU, inaccessible depuis le 404
+# KernelSU : RexxSU/KernelSU, commit c69b298 (RexxSU, tag v3.3.1+67)
+#            -> source KernelSU remplacée par RexxSU/KernelSU
 # Hooks    : KSU_TAMPER_SYSCALL_TABLE + hooks manuels (sys_reboot)
 # SusFS    : patch cyberc3dr nGKI 4.19 + routage direct dans supercall.c
 # Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + TRY_UMOUNT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
@@ -23,8 +23,8 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 # MODIF KSU-SRC : source du driver epinglee sur un commit precis.
 # Ne pas remplacer par une branche : le depot d'origine reecrit son historique.
-KSU_REPO="https://github.com/kaixenberg/KernelSU.git"
-KSU_SHA="372948b9f65f02bead33f54b88a4b8322c3217b8"
+KSU_REPO="https://github.com/RexxSU/KernelSU.git"
+KSU_SHA="c69b298c72beb87a67efdb3ead48d0de93bdf698"
 
 clone_ksu() {
     # $1 = dossier de destination ; echoue (set -e) si le commit est introuvable
@@ -35,7 +35,7 @@ clone_ksu() {
     git -C "$1" checkout -q FETCH_HEAD
 }
 
-echo "=== BUILD KernelSU (kaixenberg @ 372948b9, base backslashxx) + SusFS (routage supercall.c) ==="
+echo "=== BUILD KernelSU (RexxSU @ $KSU_SHA) + SusFS (routage supercall.c) ==="
 df -h
 
 # ==================== 0. ENVIRONNEMENT ====================
@@ -109,9 +109,9 @@ if 'get_cred_rcu(cred)' not in content:
 PYEOF
 fi
 
-# ==================== 2. CLONE KERNELSU (kaixenberg @ commit epingle) ====================
-# MODIF KSU-SRC : remplace le clone de backslashxx/KernelSU + tag v3.3.0-52
-echo "=== Clone KernelSU (kaixenberg @ $KSU_SHA) ==="
+# ==================== 2. CLONE KERNELSU (RexxSU @ commit epingle) ====================
+# MODIF KSU-SRC : clone RexxSU/KernelSU + tag v3.3.1+67
+echo "=== Clone KernelSU (RexxSU @ $KSU_SHA) ==="
 rm -rf drivers/kernelsu /tmp/KernelSU || true
 
 clone_ksu /tmp/KernelSU
@@ -618,7 +618,6 @@ set +e
     --enable KSU_TAMPER_SYSCALL_TABLE \
     --disable KSU_KPROBES_KSUD \
     --enable KSU_LSM_SECURITY_HOOKS \
-    --enable KSU_FEATURE_SULOG \
     --enable KSU_FEATURE_ADBROOT \
     --enable KSU_SUSFS \
     --enable KSU_SUSFS_ENABLE_LOG \
@@ -874,7 +873,7 @@ cd ..
 
 # ==================== 10. SORTIE ====================
 mkdir -p output
-cp final_boot.img output/Backslashxx-SuSFS-IOCTL-boot.img
+cp final_boot.img output/RexxSU-SusFS-IOCTL-boot.img
 cp dtbo-stock.img output/dtbo.img 2>/dev/null || true
 cp kernel_sources/build.log output/
 cp "$GITHUB_WORKSPACE/ksud" output/ksud 2>/dev/null || true
