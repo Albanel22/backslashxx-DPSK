@@ -7,13 +7,15 @@
 # KernelSU : midori01/KernelSU (branche xx)
 # Hooks    : KSU_TAMPER_SYSCALL_TABLE + hooks manuels (sys_reboot)
 # SusFS    : patch cyberc3dr nGKI 4.19 + routage natif supercall.c + stubs
-# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + SPOOF_UNAME + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
+# Profil   : SUS_PATH + core + logs + SUS_MOUNT + SUS_KSTAT + SPOOF_UNAME
+#            + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG
+#            + OPEN_REDIRECT + SUS_MAP   (<-- ajoutés dans cette version)
 # =============================================================================
 set -e
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-echo "=== BUILD midori01 KernelSU (xx) + SusFS (routage natif + stubs) ==="
+echo "=== BUILD midori01 KernelSU (xx) + SusFS (OPEN_REDIRECT + SUS_MAP) ==="
 df -h
 
 # ==================== 0. ENVIRONNEMENT ====================
@@ -164,13 +166,53 @@ PYEOF_SYMBOL
 
 echo "✅ Patch SusFS nGKI appliqué"
 
-# ==================== 2a-ter. DÉFINITIONS MANQUANTES SUSFS ====================
-echo "=== Ajout des définitions manquantes SuSFS ==="
+# ==================== 2a-bis. SONDE OPEN_REDIRECT + SUS_MAP ====================
+echo "=== Sonde OPEN_REDIRECT + SUS_MAP (aucun stub autorisé) ==="
 
 if [ ! -f "fs/susfs.c" ]; then
     echo "❌ fs/susfs.c introuvable"
     exit 1
 fi
+
+PROBE_FAIL=0
+
+# Fonctions réelles (corps, pas simple déclaration) dans fs/susfs.c
+for fn in susfs_add_open_redirect susfs_add_sus_map; do
+    if grep -qE "^(int|void)\s+${fn}\s*\(" fs/susfs.c; then
+        echo "✅ ${fn} défini dans fs/susfs.c"
+    else
+        echo "❌ ${fn} absent de fs/susfs.c (le patch ne l'apporte pas)"
+        PROBE_FAIL=1
+    fi
+done
+
+# Rejets sur les fichiers touchés par ces deux fonctions
+echo "--- Rejets éventuels (.rej) ---"
+find . -type f -name '*.rej' -print || true
+for f in fs/open.c fs/namei.c fs/proc/task_mmu.c fs/proc/base.c mm/memory.c; do
+    if [ -f "${f}.rej" ]; then
+        echo "❌ Rejet sur $f"
+        cat "${f}.rej"
+        PROBE_FAIL=1
+    fi
+done
+
+# Hooks côté noyau (hors fs/susfs.c et include/)
+echo "--- Hooks SUS_MAP (fichiers) ---"
+grep -lE "CONFIG_KSU_SUSFS_SUS_MAP|susfs_.*sus_map" \
+    fs/proc/task_mmu.c fs/proc/base.c mm/memory.c 2>/dev/null || echo "⚠️ aucun hook SUS_MAP trouvé"
+echo "--- Hooks OPEN_REDIRECT (fichiers) ---"
+grep -rlE "CONFIG_KSU_SUSFS_OPEN_REDIRECT" fs/ include/ 2>/dev/null | grep -v "fs/susfs.c" \
+    || echo "⚠️ aucun hook OPEN_REDIRECT hors susfs.c"
+
+if [ "$PROBE_FAIL" -ne 0 ]; then
+    echo "❌ Sonde échouée : corriger le patch avant de compiler (pas de stub pour ces fonctions)"
+    exit 1
+fi
+echo "✅ Sonde OPEN_REDIRECT + SUS_MAP OK"
+
+# ==================== 2a-ter. DÉFINITIONS MANQUANTES SUSFS ====================
+echo "=== Ajout des définitions manquantes SuSFS ==="
 
 python3 << 'PYEOF'
 from pathlib import Path
@@ -347,6 +389,10 @@ fi
 grep -q "SUSFS_MAGIC" "$SUPERCALL_C" || { echo "❌ SUSFS_MAGIC absent dans supercall.c"; exit 1; }
 grep -q "CMD_SUSFS_SHOW_VERSION" "$SUPERCALL_C" || { echo "❌ CMD_SUSFS_SHOW_VERSION absent dans supercall.c"; exit 1; }
 
+# Les commandes des deux nouvelles fonctions doivent être routées
+grep -q "CMD_SUSFS_ADD_OPEN_REDIRECT" "$SUPERCALL_C" || echo "⚠️ CMD_SUSFS_ADD_OPEN_REDIRECT non routé dans supercall.c"
+grep -q "CMD_SUSFS_ADD_SUS_MAP" "$SUPERCALL_C" || echo "⚠️ CMD_SUSFS_ADD_SUS_MAP non routé dans supercall.c"
+
 echo "✅ Routage SusFS natif déjà présent dans supercall.c"
 
 # ==================== 2a-sexies. VÉRIFICATION & STUBS FONCTIONS SUSFS ====================
@@ -374,6 +420,14 @@ import sys
 missing = sys.argv[1:]
 path = Path("fs/susfs.c")
 text = path.read_text()
+
+# Jamais de stub pour ces fonctions : un stub ferait apparaître la
+# fonctionnalité comme active alors qu'elle ne fait rien.
+protected = {"susfs_add_open_redirect", "susfs_add_sus_map"}
+for fn in missing:
+    if fn in protected:
+        print(f"❌ {fn} manquant : stub interdit, corriger le patch SuSFS")
+        sys.exit(1)
 
 known_stubs = {
     "susfs_set_sus_path_uid_filter": '''void __attribute__((weak)) susfs_set_sus_path_uid_filter(void __user **user_info)
@@ -439,7 +493,7 @@ if [ -d "/tmp/KernelSU/kernel/hook" ]; then
     ls /tmp/KernelSU/kernel/hook/
 fi
 
-# ==================== 4. CONFIGURATION (CORRIGÉE) ====================
+# ==================== 4. CONFIGURATION ====================
 export ARCH=arm64
 export SUBARCH=arm64
 export CROSS_COMPILE=aarch64-linux-gnu-
@@ -495,8 +549,8 @@ done
     --enable KSU_SUSFS_SPOOF_UNAME \
     --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
     --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-    --disable KSU_SUSFS_OPEN_REDIRECT \
-    --disable KSU_SUSFS_SUS_MAP \
+    --enable KSU_SUSFS_OPEN_REDIRECT \
+    --enable KSU_SUSFS_SUS_MAP \
     --enable KALLSYMS \
     --enable KALLSYMS_ALL \
     --disable KPROBES \
@@ -532,25 +586,18 @@ for symbol in \
     KSU_SUSFS_SUS_KSTAT \
     KSU_SUSFS_SPOOF_UNAME \
     KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-    KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; do
-    if grep -q "^CONFIG_${symbol}=y$" out/.config; then
-        echo "✅ CONFIG_${symbol} activé"
-    else
-        echo "❌ CONFIG_${symbol} manquant"
-        exit 1
-    fi
-done
-
-for symbol in \
+    KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
     KSU_SUSFS_OPEN_REDIRECT \
     KSU_SUSFS_SUS_MAP; do
     if grep -q "^CONFIG_${symbol}=y$" out/.config; then
-        echo "❌ CONFIG_${symbol} ne doit pas être activé"
+        echo "✅ CONFIG_${symbol} activé"
+    else
+        echo "❌ CONFIG_${symbol} manquant (symbole absent du Kconfig ou dépendance non satisfaite)"
         exit 1
     fi
 done
 
-echo "✅ Profil validé"
+echo "✅ Profil validé (10 options SuSFS)"
 
 # ==================== 5. PATCH SIGNATURES MODULE ====================
 sed -i 's/if (!check_version(/if (0 \&\& !check_version(/g' kernel/module.c
@@ -596,6 +643,16 @@ if [ ! -f "out/arch/arm64/boot/Image" ]; then
     exit 1
 fi
 echo "✅ Compilation noyau réussie"
+
+# --- 7b : vérifie que les deux fonctions sont réellement compilées ---
+echo "=== Vérification symboles OPEN_REDIRECT / SUS_MAP dans le noyau ==="
+for sym in susfs_add_open_redirect susfs_add_sus_map; do
+    if [ -f out/vmlinux ] && (llvm-nm out/vmlinux 2>/dev/null || nm out/vmlinux 2>/dev/null) | grep -q " ${sym}$"; then
+        echo "✅ ${sym} présent dans vmlinux"
+    else
+        echo "⚠️ ${sym} introuvable dans vmlinux (peut être masqué par HIDE_KSU_SUSFS_SYMBOLS ou inliné)"
+    fi
+done
 
 # ==================== 8. COMPILATION KSUD ====================
 cd "$GITHUB_WORKSPACE"
@@ -746,9 +803,10 @@ echo "✅ Repack terminé : $(du -h final_boot.img | cut -f1)"
 
 # ==================== 10. SORTIE ====================
 mkdir -p output
-cp final_boot.img output/Backslashxx-SuSFS-IOCTL-boot.img
+cp final_boot.img output/Backslashxx-SuSFS-Full-boot.img
 cp dtbo-stock.img output/dtbo.img 2>/dev/null || true
 cp kernel_sources/build.log output/
+cp kernel_sources/susfs_patch.log output/ 2>/dev/null || true
 cp "$GITHUB_WORKSPACE/ksud" output/ksud 2>/dev/null || true
 
 # ==================== 10b. MODULE USERSPACE SUSFS ====================
