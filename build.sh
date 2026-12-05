@@ -486,6 +486,16 @@ printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
 sed -i "/endmenu/i\source \"drivers/kernelsu/Kconfig\"" drivers/Kconfig
 echo "✅ KernelSU intégré"
 
+echo "=== AUDIT marquage démonté ==="
+{
+  echo "--- marquage ---"
+  grep -rnE "susfs_set_current_proc_umounted|TIF_PROC_UMOUNTED|susfs_is_current_proc_umounted" \
+    /tmp/KernelSU/kernel fs include arch/arm64/include kernel 2>/dev/null | head -40
+  echo "--- hook setuid / umount ---"
+  grep -rnE "ksu_handle_setuid|ksu_handle_setresuid|ksu_uid_should_umount|try_umount" \
+    /tmp/KernelSU/kernel 2>/dev/null | head -40
+} | tee "$GITHUB_WORKSPACE/audit-umounted.txt" || true
+
 # ==================== 3. VÉRIFICATION HOOKS ====================
 echo "=== Vérification des hooks natifs ==="
 if [ -d "/tmp/KernelSU/kernel/hook" ]; then
