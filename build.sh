@@ -135,6 +135,21 @@ fi
 
 find . -type f -name '*.orig' -delete
 
+echo "=== AUDIT hooks SuSFS posés ==="
+for f in mm/memory.c fs/proc/task_mmu.c fs/proc/base.c; do
+  echo "--- $f ---"
+  grep -n -B4 -A4 -iE "susfs|sus_map" "$f" | head -80
+done | tee "$GITHUB_WORKSPACE/audit-hooks.txt" || true
+
+{
+  echo "--- setuid_hook.c ---"
+  sed -n '1,60p' /tmp/KernelSU/kernel/hook/setuid_hook.c
+  echo "--- allowlist.c ---"
+  sed -n '235,275p' /tmp/KernelSU/kernel/policy/allowlist.c
+  echo "--- Makefile ---"
+  grep -n "lsm_hooks\|setuid_hook\|kernel_umount" /tmp/KernelSU/kernel/Makefile
+} | tee "$GITHUB_WORKSPACE/audit-umount2.txt" || true
+
 # --- Fix include susfs_def.h dans fs/stat.c ---
 python3 - <<'PYEOF_STAT'
 from pathlib import Path
